@@ -4,20 +4,26 @@
 #include <sched.h>
 #include <assert.h>
 
-void
-wakeup_proc(struct proc_struct *proc) {
-    assert(proc->state != PROC_ZOMBIE && proc->state != PROC_RUNNABLE);
-    proc->state = PROC_RUNNABLE;
+void wakeup_proc(struct proc_struct *proc)
+{
+    assert(proc->state != PROC_ZOMBIE);
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    {
+        if (proc->state != PROC_RUNNABLE)
+        {
+            proc->state = PROC_RUNNABLE;
+            proc->wait_state = 0;
+        }
+        else
+        {
+            warn("wakeup runnable process.\n");
+        }
+    }
+    local_intr_restore(intr_flag);
 }
 
-//LAB4 function3 2410621
-
-// schedule - 按 FIFO 轮转挑出下一个可运行的线程
-//   规则一：从 current 的下一个节点开始找；current 是 idleproc 时从表头开始；
-//   规则二：绕 proc_list 走一圈，取第一个 PROC_RUNNABLE 的线程；
-//           一个都找不到就回退到 idleproc；
-//   规则三：先把 current->need_resched 清零，把这次运行记到 next->runs 上，
-//           只有 next 不是 current 时才真正切换。
+//lab4 请补充你在lab4中的代码
 void
 schedule(void) {
     bool intr_flag;
@@ -47,5 +53,3 @@ schedule(void) {
     }
     local_intr_restore(intr_flag);
 }
-
-

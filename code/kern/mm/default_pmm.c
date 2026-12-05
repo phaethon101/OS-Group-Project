@@ -1,10 +1,10 @@
 #include <pmm.h>
 #include <list.h>
+#include <string.h>
+#include <default_pmm.h>
 #include <best_fit_pmm.h>
 #include <stdio.h>
-
 //lab2 请补充你在lab2中的代码
-
 // Best-Fit 管理器的内部状态。
 // 与 First-Fit 使用完全相同的空闲区约定：只有空闲块的首页挂在 free_list 上，
 // 首页的 property 记录块长度且 PageProperty 为 1；链表按物理页号升序排列。
@@ -146,9 +146,9 @@ best_nr_free_pages(void) {
     return nr_free;
 }
 
-// 框架自带的测试：不得修改 basic_check 与 best_fit_check。
 static void
-basic_check(void) {
+basic_check(void)
+{
     struct Page *p0, *p1, *p2;
     p0 = p1 = p2 = NULL;
     assert((p0 = alloc_page()) != NULL);
@@ -196,6 +196,74 @@ basic_check(void) {
     free_page(p);
     free_page(p1);
     free_page(p2);
+}
+
+// below code is used to check the first fit allocation algorithm (your EXERCISE 1)
+// NOTICE: You SHOULD NOT CHANGE basic_check, default_check functions!
+static void
+default_check(void)
+{
+    int count = 0, total = 0;
+    list_entry_t *le = &free_list;
+    while ((le = list_next(le)) != &free_list)
+    {
+        struct Page *p = le2page(le, page_link);
+        assert(PageProperty(p));
+        count++, total += p->property;
+    }
+    assert(total == nr_free_pages());
+
+    basic_check();
+
+    struct Page *p0 = alloc_pages(5), *p1, *p2;
+    assert(p0 != NULL);
+    assert(!PageProperty(p0));
+
+    list_entry_t free_list_store = free_list;
+    list_init(&free_list);
+    assert(list_empty(&free_list));
+    assert(alloc_page() == NULL);
+
+    unsigned int nr_free_store = nr_free;
+    nr_free = 0;
+
+    free_pages(p0 + 2, 3);
+    assert(alloc_pages(4) == NULL);
+    assert(PageProperty(p0 + 2) && p0[2].property == 3);
+    assert((p1 = alloc_pages(3)) != NULL);
+    assert(alloc_page() == NULL);
+    assert(p0 + 2 == p1);
+
+    p2 = p0 + 1;
+    free_page(p0);
+    free_pages(p1, 3);
+    assert(PageProperty(p0) && p0->property == 1);
+    assert(PageProperty(p1) && p1->property == 3);
+
+    assert((p0 = alloc_page()) == p2 - 1);
+    free_page(p0);
+    assert((p0 = alloc_pages(2)) == p2 + 1);
+
+    free_pages(p0, 2);
+    free_page(p2);
+
+    assert((p0 = alloc_pages(5)) != NULL);
+    assert(alloc_page() == NULL);
+
+    assert(nr_free == 0);
+    nr_free = nr_free_store;
+
+    free_list = free_list_store;
+    free_pages(p0, 5);
+
+    le = &free_list;
+    while ((le = list_next(le)) != &free_list)
+    {
+        struct Page *p = le2page(le, page_link);
+        count--, total -= p->property;
+    }
+    assert(count == 0);
+    assert(total == 0);
 }
 
 static void
@@ -278,8 +346,6 @@ best_fit_check(void) {
     #endif
 }
 
-/* Best-Fit 物理内存管理器的注册表，pmm_init() 通过它接管物理页管理。
- * lab4 骨架的 pmm.c 引用的是 default_pmm_manager，故沿用该名字注册。 */
 const struct pmm_manager default_pmm_manager = {
     .name = "default_pmm_manager",
     .init = best_init,
@@ -289,4 +355,3 @@ const struct pmm_manager default_pmm_manager = {
     .nr_free_pages = best_nr_free_pages,
     .check = best_fit_check,
 };
-

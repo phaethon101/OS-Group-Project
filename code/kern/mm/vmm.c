@@ -34,32 +34,8 @@
      void check_pgfault(void);
 */
 
-// szx func : print_vma and print_mm
-void print_vma(char *name, struct vma_struct *vma)
-{
-    cprintf("-- %s print_vma --\n", name);
-    cprintf("   mm_struct: %p\n", vma->vm_mm);
-    cprintf("   vm_start,vm_end: %x,%x\n", vma->vm_start, vma->vm_end);
-    cprintf("   vm_flags: %x\n", vma->vm_flags);
-    cprintf("   list_entry_t: %p\n", &vma->list_link);
-}
-
-void print_mm(char *name, struct mm_struct *mm)
-{
-    cprintf("-- %s print_mm --\n", name);
-    cprintf("   mmap_list: %p\n", &mm->mmap_list);
-    cprintf("   map_count: %d\n", mm->map_count);
-    list_entry_t *list = &mm->mmap_list;
-    for (int i = 0; i < mm->map_count; i++)
-    {
-        list = list_next(list);
-        print_vma(name, le2vma(list, list_link));
-    }
-}
-
 static void check_vmm(void);
 static void check_vma_struct(void);
-static void check_pgfault(void);
 
 // mm_create -  alloc a mm_struct & initialize it.
 struct mm_struct *
@@ -73,7 +49,11 @@ mm_create(void)
         mm->mmap_cache = NULL;
         mm->pgdir = NULL;
         mm->map_count = 0;
+
         mm->sm_priv = NULL;
+
+        set_mm_count(mm, 0);
+        lock_init(&(mm->mm_lock));
     }
     return mm;
 }
@@ -175,6 +155,7 @@ void insert_vma_struct(struct mm_struct *mm, struct vma_struct *vma)
 // mm_destroy - free mm and mm internal fields
 void mm_destroy(struct mm_struct *mm)
 {
+    assert(mm_count(mm) == 0);
 
     list_entry_t *list = &(mm->mmap_list), *le;
     while ((le = list_next(list)) != list)
@@ -184,6 +165,140 @@ void mm_destroy(struct mm_struct *mm)
     }
     kfree(mm); // kfree mm
     mm = NULL;
+}
+
+int mm_map(struct mm_struct *mm, uintptr_t addr, size_t len, uint32_t vm_flags,
+           struct vma_struct **vma_store)
+{
+    uintptr_t start = ROUNDDOWN(addr, PGSIZE), end = ROUNDUP(addr + len, PGSIZE);
+    if (!USER_ACCESS(start, end))
+    {
+        return -E_INVAL;
+    }
+
+    assert(mm != NULL);
+
+    int ret = -E_INVAL;
+
+    struct vma_struct *vma;
+    if ((vma = find_vma(mm, start)) != NULL && end > vma->vm_start)
+    {
+        goto out;
+    }
+    ret = -E_NO_MEM;
+
+    if ((vma = vma_create(start, end, vm_flags)) == NULL)
+    {
+        goto out;
+    }
+    insert_vma_struct(mm, vma);
+    if (vma_store != NULL)
+    {
+        *vma_store = vma;
+    }
+    ret = 0;
+
+out:
+    return ret;
+}
+
+//lab5 function3 YOUR CODE 
+// dup_mmap_cleanup - 回滚 dup_mmap 过程中已经复制到 to 的 vma 和页面
+static void
+dup_mmap_cleanup(struct mm_struct *to)
+{
+    list_entry_t *list = &(to->mmap_list), *le;
+    while ((le = list_next(list)) != list)
+    {
+        struct vma_struct *vma = le2vma(le, list_link);
+        // 先撤销页表映射并释放已拷贝的物理页，再回收 vma
+        unmap_range(to->pgdir, vma->vm_start, vma->vm_end);
+        exit_range(to->pgdir, vma->vm_start, vma->vm_end);
+        list_del(le);
+        kfree(vma);
+    }
+    to->mmap_cache = NULL;
+    to->map_count = 0;
+    set_mm_count(to, 0);
+}
+
+// dup_mmap - 按 vma 粒度把 from 的合法虚拟内存区域复制到 to
+int dup_mmap(struct mm_struct *to, struct mm_struct *from)
+{
+    assert(to != NULL && from != NULL && to->pgdir != NULL);
+
+    list_entry_t *list = &(from->mmap_list), *le = list;
+    while ((le = list_next(le)) != list)
+    {
+        struct vma_struct *vma = le2vma(le, list_link);
+
+        // 借助 find_vma 校验区间确实属于父进程的合法映射
+        if (vma->vm_start >= vma->vm_end ||
+            !USER_ACCESS(vma->vm_start, vma->vm_end) ||
+            find_vma(from, vma->vm_start) != vma)
+        {
+            continue;
+        }
+
+        struct vma_struct *nvma = vma_create(vma->vm_start, vma->vm_end,
+                                             vma->vm_flags);
+        if (nvma == NULL)
+        {
+            goto bad_dup_mmap;
+        }
+        insert_vma_struct(to, nvma);
+
+        // fork 路径按页完整复制，不共享物理页
+        if (copy_range(to->pgdir, from->pgdir, vma->vm_start,
+                       vma->vm_end, 0) != 0)
+        {
+            goto bad_dup_mmap;
+        }
+    }
+    return 0;
+
+bad_dup_mmap:
+    dup_mmap_cleanup(to);
+    return -E_NO_MEM;
+}
+
+
+
+void exit_mmap(struct mm_struct *mm)
+{
+    assert(mm != NULL && mm_count(mm) == 0);
+    pde_t *pgdir = mm->pgdir;
+    list_entry_t *list = &(mm->mmap_list), *le = list;
+    while ((le = list_next(le)) != list)
+    {
+        struct vma_struct *vma = le2vma(le, list_link);
+        unmap_range(pgdir, vma->vm_start, vma->vm_end);
+    }
+    while ((le = list_next(le)) != list)
+    {
+        struct vma_struct *vma = le2vma(le, list_link);
+        exit_range(pgdir, vma->vm_start, vma->vm_end);
+    }
+}
+
+bool copy_from_user(struct mm_struct *mm, void *dst, const void *src, size_t len, bool writable)
+{
+    if (!user_mem_check(mm, (uintptr_t)src, len, writable))
+    {
+        return 0;
+    }
+    memcpy(dst, src, len);
+    return 1;
+}
+
+bool copy_to_user(struct mm_struct *mm, void *dst, const void *src, size_t len)
+{
+    if (!user_mem_check(mm, (uintptr_t)dst, len, 1))
+    {
+        return 0;
+    }
+    memcpy(dst, src, len);
+    return 1;
 }
 
 // vmm_init - initialize virtual memory management
@@ -197,6 +312,8 @@ void vmm_init(void)
 static void
 check_vmm(void)
 {
+    // size_t nr_free_pages_store = nr_free_pages();
+
     check_vma_struct();
     // check_pgfault();
 
@@ -206,6 +323,8 @@ check_vmm(void)
 static void
 check_vma_struct(void)
 {
+    // size_t nr_free_pages_store = nr_free_pages();
+
     struct mm_struct *mm = mm_create();
     assert(mm != NULL);
 
@@ -266,4 +385,37 @@ check_vma_struct(void)
     mm_destroy(mm);
 
     cprintf("check_vma_struct() succeeded!\n");
+}
+bool user_mem_check(struct mm_struct *mm, uintptr_t addr, size_t len, bool write)
+{
+    if (mm != NULL)
+    {
+        if (!USER_ACCESS(addr, addr + len))
+        {
+            return 0;
+        }
+        struct vma_struct *vma;
+        uintptr_t start = addr, end = addr + len;
+        while (start < end)
+        {
+            if ((vma = find_vma(mm, start)) == NULL || start < vma->vm_start)
+            {
+                return 0;
+            }
+            if (!(vma->vm_flags & ((write) ? VM_WRITE : VM_READ)))
+            {
+                return 0;
+            }
+            if (write && (vma->vm_flags & VM_STACK))
+            {
+                if (start < vma->vm_start + PGSIZE)
+                { // check stack start & size
+                    return 0;
+                }
+            }
+            start = vma->vm_end;
+        }
+        return 1;
+    }
+    return KERN_ACCESS(addr, addr + len);
 }

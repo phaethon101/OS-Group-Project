@@ -1,7 +1,6 @@
 #include <riscv.h>
 
-//LAB4 function3 2410621
-
+//lab4 请补充你在lab4中的代码
     .text
     .align 2
     .globl switch_to

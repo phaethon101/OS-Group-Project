@@ -1,14 +1,20 @@
-#include <assert.h>
-#include <clock.h>
-#include <console.h>
 #include <defs.h>
-#include <kdebug.h>
-#include <memlayout.h>
 #include <mmu.h>
+#include <memlayout.h>
+#include <clock.h>
+#include <trap.h>
 #include <riscv.h>
 #include <stdio.h>
-#include <trap.h>
+#include <assert.h>
+#include <console.h>
 #include <vmm.h>
+#include <kdebug.h>
+#include <unistd.h>
+#include <syscall.h>
+#include <error.h>
+#include <sched.h>
+#include <sync.h>
+#include <sbi.h>
 
 #define TICK_NUM 100
 
@@ -21,26 +27,33 @@ static void print_ticks()
 #endif
 }
 
-/* idt_init - 把中断向量表指向 kern/trap/trapentry.S 里的入口
- */
+/* idt_init - initialize IDT to each of the entry points in kern/trap/vectors.S */
 void idt_init(void)
 {
     extern void __alltraps(void);
-    /* 把 sscratch 置 0：告诉异常向量表，当前已经在内核里执行 */
+    /* Set sscratch register to 0, indicating to exception vector that we are
+     * presently executing in the kernel */
     write_csr(sscratch, 0);
-    /* 设置异常向量入口地址 */
+    /* Set the exception vector address */
     write_csr(stvec, &__alltraps);
-    /* 允许内核访问用户内存（SUM 位） */
+    /* Allow kernel to access user memory */
     set_csr(sstatus, SSTATUS_SUM);
+}
+
+/* trap_in_kernel - test if trap happened in kernel */
+bool trap_in_kernel(struct trapframe *tf)
+{
+    return (tf->status & SSTATUS_SPP) != 0;
 }
 
 void print_trapframe(struct trapframe *tf)
 {
     cprintf("trapframe at %p\n", tf);
+    // cprintf("trapframe at 0x%x\n", tf);
     print_regs(&tf->gpr);
     cprintf("  status   0x%08x\n", tf->status);
     cprintf("  epc      0x%08x\n", tf->epc);
-    cprintf("  badvaddr 0x%08x\n", tf->badvaddr);
+    cprintf("  tval 0x%08x\n", tf->tval);
     cprintf("  cause    0x%08x\n", tf->cause);
 }
 
@@ -82,31 +95,10 @@ void print_regs(struct pushregs *gpr)
 
 extern struct mm_struct *check_mm_struct;
 
-//lab3 function2 2410621
-
-/* *
- * trap_cause_code - 取出 scause 里的原因编码
- *
- * 中断时 scause 的最高位（bit 63）为 1，低 63 位才是中断编号；
- * 异常时最高位为 0。比较前必须把它屏蔽掉，否则 IRQ_S_TIMER(5)
- * 这类小整数永远匹配不上。
- * */
+//lab3 请补充你在lab3中的代码
 static uintptr_t trap_cause_code(uintptr_t cause) {
     return cause & ~((uintptr_t)1 << (sizeof(uintptr_t) * 8 - 1));
 }
-
-/* *
- * instruction_length - 返回 epc 处那条指令的字节长度（2 或 4）
- *
- * RISC-V 规定 32 位指令的低 2 位恒为 0b11，否则是 16 位压缩指令。
- * 开启 C 扩展后，汇编器会把 ebreak 压缩成 c.ebreak（2 字节），
- * 所以 sepc 的推进量不能一律按 4 计算。
- * */
-static size_t instruction_length(uintptr_t epc) {
-    uint16_t insn = *(volatile uint16_t *)epc;
-    return ((insn & 0x3) == 0x3) ? 4 : 2;
-}
-
 /* *
  * interrupt_handler - 处理中断（scause 最高位为 1）
  *
@@ -121,6 +113,11 @@ void interrupt_handler(struct trapframe *tf) {
         /* 先续上下一次时钟事件，避免后续处理把定时精度拖偏 */
         clock_set_next_event();
         ticks++;
+        /* 时钟中断只标记需要重新调度，真正的进程切换由 trap() 在
+         * 返回用户态前统一完成；在中断处理函数里直接 schedule() 不安全。 */
+        if (current != NULL) {
+            current->need_resched = 1;
+        }
         if (ticks % TICK_NUM == 0) {
             print_ticks();
         }
@@ -137,16 +134,43 @@ void interrupt_handler(struct trapframe *tf) {
         break;
     }
 }
+//lab5 function1 YOUR CODE update exception_handler
+
+/* *
+ * instruction_length - 返回 epc 处那条指令的字节长度（2 或 4）
+ *
+ * RISC-V 规定 32 位指令的低 2 位恒为 0b11，否则是 16 位压缩指令。
+ * 本项目默认开启 C 扩展，ebreak 可能被汇编成 2 字节的 c.ebreak，
+ * 所以 epc 的推进量不能一律按 4 计算。
+ *
+ * 这里读的是 epc 处的指令字节，若异常发生在用户态就是用户地址；
+ * idt_init() 已经置位 sstatus.SUM，内核可以读用户内存，因此安全。
+ * */
+static size_t instruction_length(uintptr_t epc)
+{
+    uint16_t insn = *(volatile uint16_t *)epc;
+    return ((insn & 0x3) == 0x3) ? 4 : 2;
+}
 
 /* *
  * exception_handler - 处理异常（scause 最高位为 0）
  *
- * 非法指令和断点异常处理完必须把 tf->epc 推进到"下一条指令"，
+ * lab3 的版本只处理内核自己的非法指令与断点；lab5 增加用户态系统调用分支：
+ * 用户程序执行 ecall 后 scause = CAUSE_USER_ECALL，交给 syscall() 分发。
+ *
+ * 无论哪个分支，处理完都必须把 tf->epc 推进到下一条指令，
  * 否则 sret 回去会重新执行同一条指令，形成异常死循环。
- * 其余异常用 print_trapframe() 兜底。
  * */
-void exception_handler(struct trapframe *tf) {
-    switch (tf->cause) {
+void exception_handler(struct trapframe *tf)
+{
+    switch (tf->cause)
+    {
+    case CAUSE_USER_ECALL:
+        /* ecall 是 32 位指令，固定占 4 字节；先推进返回地址再分发，
+         * 这样即使 syscall 把进程切走，下次回来也不会重复陷入。 */
+        tf->epc += 4;
+        syscall();
+        break;
     case CAUSE_ILLEGAL_INSTRUCTION:
         cprintf("Illegal instruction at 0x%016lx\n", tf->epc);
         tf->epc += instruction_length(tf->epc);
@@ -156,29 +180,59 @@ void exception_handler(struct trapframe *tf) {
         tf->epc += instruction_length(tf->epc);
         break;
     default:
+        /* 未要求具体处理的异常统一兜底输出，便于定位问题 */
         print_trapframe(tf);
         break;
     }
 }
 
-
-
-/* *
- * trap - 异常/中断的总处理入口。trap() 返回后，
- * kern/trap/trapentry.S 里的代码会从 trapframe 中恢复被保存的 CPU 现场，
- * 再用 sret 从中断/异常中返回。
- * */
-void trap(struct trapframe *tf)
+static inline void trap_dispatch(struct trapframe *tf)
 {
-    // 按 trap 的类型分派：scause 最高位为 1 是中断，否则是异常
     if ((intptr_t)tf->cause < 0)
     {
-        // 中断
+        // interrupts
         interrupt_handler(tf);
     }
     else
     {
-        // 异常
+        // exceptions
         exception_handler(tf);
+    }
+}
+
+/* *
+ * trap - handles or dispatches an exception/interrupt. if and when trap() returns,
+ * the code in kern/trap/trapentry.S restores the old CPU state saved in the
+ * trapframe and then uses the iret instruction to return from the exception.
+ * */
+void trap(struct trapframe *tf)
+{
+    // dispatch based on what type of trap occurred
+    //    cputs("some trap");
+    if (current == NULL)
+    {
+        trap_dispatch(tf);
+    }
+    else
+    {
+        struct trapframe *otf = current->tf;
+        current->tf = tf;
+
+        bool in_kernel = trap_in_kernel(tf);
+
+        trap_dispatch(tf);
+
+        current->tf = otf;
+        if (!in_kernel)
+        {
+            if (current->flags & PF_EXITING)
+            {
+                do_exit(-E_KILLED);
+            }
+            if (current->need_resched)
+            {
+                schedule();
+            }
+        }
     }
 }

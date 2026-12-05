@@ -6,6 +6,7 @@
 #include <mmu.h>
 #include <pmm.h>
 #include <sbi.h>
+#include <dtb.h>
 #include <stdio.h>
 #include <string.h>
 #include <sync.h>
@@ -13,28 +14,28 @@
 #include <riscv.h>
 #include <dtb.h>
 
-// 物理页描述符数组的虚拟地址
+// virtual address of physical page array
 struct Page *pages;
-// 物理内存总量（以页为单位）
+// amount of physical memory (in pages)
 size_t npage = 0;
-// 内核镜像按 VA=KERNBASE、PA=info.base 建立映射
+// The kernel image is mapped at VA=KERNBASE and PA=info.base
 uint_t va_pa_offset;
-// RISC-V 上物理内存从 0x80000000 开始
+// memory starts at 0x80000000 in RISC-V
 const size_t nbase = DRAM_BASE / PGSIZE;
 
-// 启动期页目录的虚拟地址
+// virtual address of boot-time page directory
 pde_t *boot_pgdir_va = NULL;
-// 启动期页目录的物理地址
+// physical address of boot-time page directory
 uintptr_t boot_pgdir_pa;
 
-// 物理内存管理器
+// physical memory management
 const struct pmm_manager *pmm_manager;
 
 static void check_alloc_page(void);
 static void check_pgdir(void);
 static void check_boot_pgdir(void);
 
-// init_pmm_manager - 初始化一个 pmm_manager 实例
+// init_pmm_manager - initialize a pmm_manager instance
 static void init_pmm_manager(void)
 {
     pmm_manager = &default_pmm_manager;
@@ -42,13 +43,14 @@ static void init_pmm_manager(void)
     pmm_manager->init();
 }
 
-// init_memmap - 调 pmm->init_memmap，把空闲页建成 Page 结构
+// init_memmap - call pmm->init_memmap to build Page struct for free memory
 static void init_memmap(struct Page *base, size_t n)
 {
     pmm_manager->init_memmap(base, n);
 }
 
-// alloc_pages - 调 pmm->alloc_pages，分配连续 n 个页（n*PAGESIZE 字节）
+// alloc_pages - call pmm->alloc_pages to allocate a continuous n*PAGESIZE
+// memory
 struct Page *alloc_pages(size_t n)
 {
     struct Page *page = NULL;
@@ -61,7 +63,7 @@ struct Page *alloc_pages(size_t n)
     return page;
 }
 
-// free_pages - 调 pmm->free_pages，释放连续 n 个页
+// free_pages - call pmm->free_pages to free a continuous n*PAGESIZE memory
 void free_pages(struct Page *base, size_t n)
 {
     bool intr_flag;
@@ -72,7 +74,8 @@ void free_pages(struct Page *base, size_t n)
     local_intr_restore(intr_flag);
 }
 
-// nr_free_pages - 调 pmm->nr_free_pages，返回当前空闲页数
+// nr_free_pages - call pmm->nr_free_pages to get the size (nr*PAGESIZE)
+// of current free memory
 size_t nr_free_pages(void)
 {
     size_t ret;
@@ -86,87 +89,53 @@ size_t nr_free_pages(void)
 }
 
 //lab2 请补充你在lab2中的代码
-
-/* *
- * page_init - 物理内存探测 + Page 描述符初始化
- *
- * 函数返回时物理内存的布局（均为物理地址）：
- *   [0x80000000, 0x80200000)                       OpenSBI
- *   [0x80200000, PADDR(end))                       内核镜像（.text/.rodata/.data/.bss）
- *   [ROUNDUP(PADDR(end), PGSIZE),
- *    + (npage - nbase) * sizeof(struct Page))      Page 描述符数组（虚拟地址为 pages）
- *   [ROUNDUP(描述符数组末尾, PGSIZE),
- *    ROUNDDOWN(mem_end, PGSIZE))                   交给 pmm_manager 的空闲页
- *
- * 注意区分四种量：虚拟地址 / 物理地址 / 物理页号 / Page 描述符地址，
- * 链接符号 end 是虚拟地址，描述符数组的末尾必须先用 PADDR 转成物理地址，
- * 才能和物理内存末端比较。
- * */
 static void page_init(void) {
-    // (1) 虚实映射偏移量：VA - PA。kern_entry 里建立的启动页表正是按这个偏移
-    //     把内核映射到高半区的，PADDR/KADDR 都依赖该全局变量。
     va_pa_offset = PHYSICAL_MEMORY_OFFSET;
 
-    // (2) 从设备树取物理内存范围（由 dtb_init() 解析后保存）
     uint64_t mem_base = get_memory_base();
     uint64_t mem_size = get_memory_size();
 
-    // 设备树信息无效则终止初始化
     if (mem_base == 0 || mem_size == 0) {
         panic("page_init: invalid physical memory range from DTB!");
     }
 
-    // mem_end 为物理内存末端（不含）
     uint64_t mem_end = mem_base + mem_size;
 
     cprintf("physical memory map:\n");
-    cprintf("  memory: 0x%016lx, [0x%016lx, 0x%016lx].\n",
-            mem_size, mem_base, mem_end - 1);
+    cprintf("  memory: 0x%016lx, [0x%016lx, 0x%016lx].\n", mem_size, mem_base, mem_end - 1);
 
-    // (3) npage 为内核可管理的物理页号上界，nbase 为 DRAM 起始页号，
-    //     描述符数组需要覆盖页号区间 [nbase, npage) 中的每一个物理页。
     npage = PPN(mem_end);
 
-    // (4) 描述符数组紧接在内核镜像尾部的 end 之后，并按页对齐。
     extern char end[];
     pages = (struct Page *)ROUNDUP((uintptr_t)end, PGSIZE);
 
-    size_t npage_desc = npage - nbase;            // 描述符个数
+    size_t npage_desc = npage - nbase;       
     size_t desc_size = npage_desc * sizeof(struct Page);
 
-    // (5) 先把所有描述符清零并置为 reserved，防止尚未完成布局的页面被提前分配
     memset(pages, 0, desc_size);
     for (size_t i = 0; i < npage_desc; i++) {
         SetPageReserved(pages + i);
     }
 
-    // (6) 描述符数组本身占用 [PADDR(pages), PADDR(pages) + desc_size)，
-    //     向上按页对齐后才是空闲区的起点；物理内存末端向下按页对齐，
-    //     尾部不足一整页的部分不能交给分配器。
     uintptr_t pages_end_pa = PADDR(pages) + desc_size;
     uintptr_t free_begin_pa = ROUNDUP(pages_end_pa, PGSIZE);
     uintptr_t free_end_pa = ROUNDDOWN(mem_end, PGSIZE);
 
-    // (7) 只有非空的完整页面区间才注册给当前 pmm_manager。
-    //     此时这些页仍处于 reserved 状态，由 init_memmap() 负责清除标记并
-    //     挂入空闲页链表（default_init_memmap 会先 assert(PageReserved(p))）。
     if (free_begin_pa < free_end_pa) {
         size_t n = (free_end_pa - free_begin_pa) / PGSIZE;
         init_memmap(pa2page(free_begin_pa), n);
     }
 }
 
-static void enable_paging(void)
-{
+static void enable_paging(void){
     write_csr(satp, 0x8000000000000000 | (boot_pgdir_pa >> RISCV_PGSHIFT));
 }
-
-// boot_map_segment - 建立并启用分页机制
-// 参数
-//  la:   需要映射的线性地址（x86 上还要经过段映射，RISC-V 上就是虚拟地址）
-//  size: 映射长度
-//  pa:   这段内存的物理地址
-//  perm: 权限位
+// boot_map_segment - setup&enable the paging mechanism
+// parameters
+//  la:   linear address of this memory need to map (after x86 segment map)
+//  size: memory size
+//  pa:   physical address of this memory
+//  perm: permission of this memory
 static void boot_map_segment(pde_t *pgdir, uintptr_t la, size_t size,
                              uintptr_t pa, uint32_t perm)
 {
@@ -182,9 +151,10 @@ static void boot_map_segment(pde_t *pgdir, uintptr_t la, size_t size,
     }
 }
 
-// boot_alloc_page - 用 pmm->alloc_pages(1) 分配一页
-// 返回值：这一页的内核虚拟地址
-// 说明：该函数用于为 PDT（页目录表）和 PT（页表）取内存
+// boot_alloc_page - allocate one page using pmm->alloc_pages(1)
+// return value: the kernel virtual address of this allocated page
+// note: this function is used to get the memory for PDT(Page Directory
+// Table)&PT(Page Table)
 static void *boot_alloc_page(void)
 {
     struct Page *p = alloc_page();
@@ -195,23 +165,30 @@ static void *boot_alloc_page(void)
     return page2kva(p);
 }
 
-// pmm_init - 建立物理内存管理器，构建 PDT/PT 以启用分页
-//           - 并检查 pmm 与分页机制的正确性
+// pmm_init - setup a pmm to manage physical memory, build PDT&PT to setup
+// paging mechanism
+//         - check the correctness of pmm & paging mechanism, print PDT&PT
 void pmm_init(void)
 {
-    // 内核需要按 4KB（或更大）的粒度分配、释放物理内存，
-    // 所以 pmm.h 里定义了一套物理内存管理器的框架（struct pmm_manager）。
-    // 先按这套框架初始化一个内存管理器，它才能分配/释放物理内存；
-    // 目前可选的有 first_fit / best_fit / worst_fit / buddy_system。
+    // We need to alloc/free the physical memory (granularity is 4KB or other
+    // size).
+    // So a framework of physical memory manager (struct pmm_manager)is defined
+    // in pmm.h
+    // First we should init a physical memory manager(pmm) based on the
+    // framework.
+    // Then pmm can alloc/free the physical memory.
+    // Now the first_fit/best_fit/worst_fit/buddy_system pmm are available.
     init_pmm_manager();
 
-    // 探测物理内存范围、保留已被占用的部分，
-    // 再用 pmm->init_memmap 建立空闲页链表
+    // detect physical memory space, reserve already used memory,
+    // then use pmm->init_memmap to create free page list
     page_init();
 
-    // 用 pmm->check 检查内存管理器的分配/释放是否正确
+    // use pmm->check to verify the correctness of the alloc/free function in a
+    // pmm
     check_alloc_page();
-    // 建立 boot_pgdir：启动期的页目录表（PDT）
+
+    // create boot_pgdir, an initial page directory(Page Directory Table, PDT)
     extern char boot_page_table_sv39[];
     boot_pgdir_va = (pte_t *)boot_page_table_sv39;
     boot_pgdir_pa = PADDR(boot_pgdir_va);
@@ -220,20 +197,20 @@ void pmm_init(void)
 
     static_assert(KERNBASE % PTSIZE == 0 && KERNTOP % PTSIZE == 0);
 
-    // 此时基本的虚拟内存映射（见 memlayout.h）已经建立，
-    // 检查这套基本映射是否正确
+    // now the basic virtual memory map(see memalyout.h) is established.
+    // check the correctness of the basic virtual memory map.
     check_boot_pgdir();
 
     kmalloc_init();
 }
 
-// get_pte - 找到线性地址 la 对应的页表项，返回它的内核虚拟地址
-//         - 若该页表项所在的页表页不存在，可按需为它分配一页
-// 参数：
-//  pgdir:  PDT 的内核虚拟基地址
-//  la:     需要映射的线性地址
-//  create: 布尔值，决定页表页不存在时是否分配
-// 返回值：该页表项的内核虚拟地址
+// get_pte - get pte and return the kernel virtual address of this pte for la
+//        - if the PT contians this pte didn't exist, alloc a page for PT
+// parameter:
+//  pgdir:  the kernel virtual base address of PDT
+//  la:     the linear address need to map
+//  create: a logical value to decide if alloc a page for PT
+// return vaule: the kernel virtual address of this pte
 pte_t *get_pte(pde_t *pgdir, uintptr_t la, bool create)
 {
     pde_t *pdep1 = &pgdir[PDX1(la)];
@@ -249,7 +226,8 @@ pte_t *get_pte(pde_t *pgdir, uintptr_t la, bool create)
         memset(KADDR(pa), 0, PGSIZE);
         *pdep1 = pte_create(page2ppn(page), PTE_U | PTE_V);
     }
-    pde_t *pdep0 = &((pte_t *)KADDR(PDE_ADDR(*pdep1)))[PDX0(la)];
+
+    pde_t *pdep0 = &((pde_t *)KADDR(PDE_ADDR(*pdep1)))[PDX0(la)];
     if (!(*pdep0 & PTE_V))
     {
         struct Page *page;
@@ -265,7 +243,7 @@ pte_t *get_pte(pde_t *pgdir, uintptr_t la, bool create)
     return &((pte_t *)KADDR(PDE_ADDR(*pdep0)))[PTX(la)];
 }
 
-// get_page - 按 PDT 与线性地址 la 找出对应的 Page 结构
+// get_page - get related Page struct for linear address la using PDT pgdir
 struct Page *get_page(pde_t *pgdir, uintptr_t la, pte_t **ptep_store)
 {
     pte_t *ptep = get_pte(pgdir, la, 0);
@@ -280,37 +258,23 @@ struct Page *get_page(pde_t *pgdir, uintptr_t la, pte_t **ptep_store)
     return NULL;
 }
 
-//LAB4 function1 2410621
-
-/* *
- * page_remove_pte - 撤销 ptep 这一条页表项所描述的映射
- *
- * 页表项内容、物理页引用计数、TLB 三者必须同步更新：
- *   1. 引用计数减一，减到 0 说明没人再用这一页了，真正还给 pmm_manager；
- *   2. 页表项清零，防止悬空映射；
- *   3. 让 TLB 里这条翻译失效，否则 CPU 还会走旧映射。
- * 调用者必须保证 ptep 非空；本函数对"本来就无效"的项安静跳过。
- * */
-static void page_remove_pte(pde_t *pgdir, uintptr_t la, pte_t *ptep)
+// page_remove_pte - free an Page sturct which is related linear address la
+//                - and clean(invalidate) pte which is related linear address la
+// note: PT is changed, so the TLB need to be invalidate
+static inline void page_remove_pte(pde_t *pgdir, uintptr_t la, pte_t *ptep)
 {
     if (*ptep & PTE_V)
     {
         struct Page *page = pte2page(*ptep);
-        if (page_ref_dec(page) == 0)
+        page_ref_dec(page);
+        if (page_ref(page) == 0)
         {
-            // 最后一个引用也消失了，这一页可以回收
             free_page(page);
         }
         *ptep = 0;
         tlb_invalidate(pgdir, la);
     }
 }
-
-/* *
- * page_remove - 撤销线性地址 la 的映射（幂等操作）
- *
- * la 本来就没有映射时安静返回，不当作异常。
- * */
 void page_remove(pde_t *pgdir, uintptr_t la)
 {
     // create = 0：只查不建，不能为了删除一条映射而去新分配页表页
@@ -320,13 +284,6 @@ void page_remove(pde_t *pgdir, uintptr_t la)
         page_remove_pte(pgdir, la, ptep);
     }
 }
-
-/* *
- * page_insert - 把物理页 page 映射到线性地址 la，权限位为 perm
- *
- * 成功返回 0；get_pte(create=1) 可能为了建中间级页表而分配物理页，
- * 一旦分配失败就返回 -E_NO_MEM，此时页表保持原样，不会留下半完成的映射。
- * */
 int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm)
 {
     // create = 1：中间级页表页不存在就现分配
@@ -363,13 +320,185 @@ int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm)
     return 0;
 }
 
-// 使 TLB 中某一条翻译失效；只有被修改的页表正是当前
-// CPU 正在使用的那一份时才有必要。
+void unmap_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
+{
+    assert(start % PGSIZE == 0 && end % PGSIZE == 0);
+    assert(USER_ACCESS(start, end));
+
+    do
+    {
+        pte_t *ptep = get_pte(pgdir, start, 0);
+        if (ptep == NULL)
+        {
+            start = ROUNDDOWN(start + PTSIZE, PTSIZE);
+            continue;
+        }
+        if (*ptep != 0)
+        {
+            page_remove_pte(pgdir, start, ptep);
+        }
+        start += PGSIZE;
+    } while (start != 0 && start < end);
+}
+
+void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
+{
+    assert(start % PGSIZE == 0 && end % PGSIZE == 0);
+    assert(USER_ACCESS(start, end));
+
+    uintptr_t d1start, d0start;
+    int free_pt, free_pd0;
+    pde_t *pd0, *pt, pde1, pde0;
+    d1start = ROUNDDOWN(start, PDSIZE);
+    d0start = ROUNDDOWN(start, PTSIZE);
+    do
+    {
+        // level 1 page directory entry
+        pde1 = pgdir[PDX1(d1start)];
+        // if there is a valid entry, get into level 0
+        // and try to free all page tables pointed to by
+        // all valid entries in level 0 page directory,
+        // then try to free this level 0 page directory
+        // and update level 1 entry
+        if (pde1 & PTE_V)
+        {
+            pd0 = page2kva(pde2page(pde1));
+            // try to free all page tables
+            free_pd0 = 1;
+            do
+            {
+                pde0 = pd0[PDX0(d0start)];
+                if (pde0 & PTE_V)
+                {
+                    pt = page2kva(pde2page(pde0));
+                    // try to free page table
+                    free_pt = 1;
+                    for (int i = 0; i < NPTEENTRY; i++)
+                        if (pt[i] & PTE_V)
+                        {
+                            free_pt = 0;
+                            break;
+                        }
+                    // free it only when all entry are already invalid
+                    if (free_pt)
+                    {
+                        free_page(pde2page(pde0));
+                        pd0[PDX0(d0start)] = 0;
+                    }
+                }
+                else
+                    free_pd0 = 0;
+                d0start += PTSIZE;
+            } while (d0start != 0 && d0start < d1start + PDSIZE && d0start < end);
+            // free level 0 page directory only when all pde0s in it are already invalid
+            if (free_pd0)
+            {
+                free_page(pde2page(pde1));
+                pgdir[PDX1(d1start)] = 0;
+            }
+        }
+        d1start += PDSIZE;
+        d0start = d1start;
+    } while (d1start != 0 && d1start < end);
+}
+
+
+//lab5 function3 YOUR CODE 
+// copy_range - 以页为单位复制 [start, end) 的映射
+//              share 为 true 时父子共享物理页，否则为子进程分配新页并复制内容
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
+{
+    assert(start % PGSIZE == 0 && end % PGSIZE == 0);
+    assert(USER_ACCESS(start, end));
+
+    uintptr_t addr = start;
+    while (addr < end)
+    {
+        // 查找父进程对应页表项，找不到说明整个二级页表都不存在
+        pte_t *ptep = get_pte(from, addr, 0);
+        if (ptep == NULL)
+        {
+            addr = ROUNDDOWN(addr + PTSIZE, PTSIZE);
+            continue;
+        }
+
+        // 只复制父进程中已经有效映射的页面
+        if (*ptep & PTE_V)
+        {
+            uint32_t perm = (*ptep & PTE_USER);
+            struct Page *page = pte2page(*ptep);
+
+            if (share)
+            {
+                // 共享物理页，page_insert 会为子进程的映射增加页引用计数
+                if (page_insert(to, page, addr, perm) != 0)
+                {
+                    goto bad_copy_range;
+                }
+            }
+            else
+            {
+                // 分配新物理页，拷贝父进程页面内容后建立子进程映射
+                struct Page *npage = alloc_page();
+                if (npage == NULL)
+                {
+                    goto bad_copy_range;
+                }
+                memcpy(page2kva(npage), page2kva(page), PGSIZE);
+                if (page_insert(to, npage, addr, perm) != 0)
+                {
+                    free_page(npage);
+                    goto bad_copy_range;
+                }
+            }
+        }
+        addr += PGSIZE;
+    }
+    return 0;
+
+bad_copy_range:
+    // 撤销当前区间已经建立好的子进程映射，避免页表残缺
+    if (addr > start)
+    {
+        unmap_range(to, start, addr);
+        exit_range(to, start, addr);
+    }
+    return -E_NO_MEM;
+}
+
+//lab4 请补充你在lab4中的代码
+
+
+// invalidate a TLB entry, but only if the page tables being
+// edited are the ones currently in use by the processor.
 void tlb_invalidate(pde_t *pgdir, uintptr_t la)
 {
-    // flush_tlb();
-    // flush_tlb 会刷新整个 TLB，有没有更好的办法？
     asm volatile("sfence.vma %0" : : "r"(la));
+}
+
+// pgdir_alloc_page - call alloc_page & page_insert functions to
+//                  - allocate a page size memory & setup an addr map
+//                  - pa<->la with linear address la and the PDT pgdir
+struct Page *pgdir_alloc_page(pde_t *pgdir, uintptr_t la, uint32_t perm)
+{
+    struct Page *page = alloc_page();
+    if (page != NULL)
+    {
+        if (page_insert(pgdir, page, la, perm) != 0)
+        {
+            free_page(page);
+            return NULL;
+        }
+        // swap_map_swappable(check_mm_struct, la, page, 0);
+        page->pra_vaddr = la;
+        assert(page_ref(page) == 1);
+        // cprintf("get No. %d  page: pra_vaddr %x, pra_link.prev %x,
+        // pra_link_next %x in pgdir_alloc_page\n", (page-pages),
+        // page->pra_vaddr,page->pra_page_link.prev,
+        // page->pra_page_link.next);
+    }
+
+    return page;
 }
 
 static void check_alloc_page(void)
@@ -381,7 +510,8 @@ static void check_alloc_page(void)
 static void check_pgdir(void)
 {
     // assert(npage <= KMEMSIZE / PGSIZE);
-    // RISC-V 上内存从 2GB 起，所以 npage 总是大于 KMEMSIZE / PGSIZE
+    // The memory starts at 2GB in RISC-V
+    // so npage is always larger than KMEMSIZE / PGSIZE
     size_t nr_free_store;
 
     nr_free_store = nr_free_pages();
@@ -481,7 +611,7 @@ static void check_boot_pgdir(void)
     cprintf("check_boot_pgdir() succeeded!\n");
 }
 
-// perm2str - 用 'u,r,w,-' 这样的字符串表示权限位
+// perm2str - use string 'u,r,w,-' to present the permission
 static const char *perm2str(int perm)
 {
     static char str[4];
@@ -492,17 +622,19 @@ static const char *perm2str(int perm)
     return str;
 }
 
-// get_pgtable_items - 在 PDT 或 PT 的 [left, right) 范围内找一段连续的线性地址空间
-//                  - 对应 (left_store*X_SIZE ~ right_store*X_SIZE) 这段区间
-//                  - PDT 时 X_SIZE = PTSIZE = 4M；PT 时 X_SIZE = PGSIZE = 4K
-// 参数：
-//  left:        未使用
-//  right:       表格范围的右边界
-//  start:       表格范围的左边界
-//  table:       表格起始地址
-//  left_store:  下一段范围右边界的存放位置
-//  right_store: 下一段范围左边界的存放位置
-// 返回值：0 表示没有有效的表项区间；否则返回该区间的权限位
+// get_pgtable_items - In [left, right] range of PDT or PT, find a continuous
+// linear addr space
+//                  - (left_store*X_SIZE~right_store*X_SIZE) for PDT or PT
+//                  - X_SIZE=PTSIZE=4M, if PDT; X_SIZE=PGSIZE=4K, if PT
+// paramemters:
+//  left:        no use ???
+//  right:       the high side of table's range
+//  start:       the low side of table's range
+//  table:       the beginning addr of table
+//  left_store:  the pointer of the high side of table's next range
+//  right_store: the pointer of the low side of table's next range
+//  return value: 0 - not a invalid item range, perm - a valid item range with
+//  perm permission
 static int get_pgtable_items(size_t left, size_t right, size_t start,
                              uintptr_t *table, size_t *left_store,
                              size_t *right_store)
