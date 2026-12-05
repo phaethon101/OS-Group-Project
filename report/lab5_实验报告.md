@@ -1308,6 +1308,8 @@ lab5 的 Challenge 要求：fork 时把父进程用户空间设为只读、子�
 
 **COW 的判定**：在 PTE 的 RSW 位（bit 8）定义 `PTE_COW = 0x100`。fork 时对可写页，父、子 PTE 都清 `PTE_W` 并置 `PTE_COW`；`do_pgfault` 只对 `PTE_COW=1` 的页做 COW 复制，`ref==1` 时清 `PTE_COW` 并恢复 `PTE_W`。代码段等真只读页不置 `PTE_COW`，写缺页仍按非法访问处理。
 
+**COW 开关**：`dup_mmap` 用 `#ifdef COW_ENABLE` 选择 `share=1` 还是 `share=0`。普通 `make` 和 `make grade` 不定义该宏，13 个评分用例全部走 `share=0` 全量复制；`build-cowtest`（以及 `make cow`/`make cow-race`）由 Makefile 自动加 `-DCOW_ENABLE`，只有 COW 测试样例使用 COW。`TOUCH_FILES` 增加了 `kern/mm/vmm.c`，保证在两种构建之间切换时 `vmm.o` 一定重新编译，不会复用旧宏。
+
 **fork 时**：`copy_mm` 的普通 fork 分支 → `dup_mmap` → `copy_range(share=1)`：
 
 - 子进程用 `(perm & ~PTE_W) | PTE_COW` 共享父页，`page_insert` 把页引用 +1；
@@ -1335,6 +1337,8 @@ lab5 的 Challenge 要求：fork 时把父进程用户空间设为只读、子�
 
 #### 状态机
 
+以下状态只适用于 `COW_ENABLE` 构建（`build-cowtest` / `make cow`）；普通构建走 `share=0`，不出现 S1。
+
 | 状态 | 含义 | `PTE_W` | `PTE_COW` | `page_ref` |
 |---|---|---|---|---|
 | S0 私有可写 | 只有一个使用者 | 1 | 0 | 1 |
@@ -1359,6 +1363,7 @@ S1/S3 --exit/unmap--> ref-1；ref==0 时 free_page
 | `kern/trap/trap.c` | `exception_handler` 增加 load/store page fault 分支，构造 error_code；失败时用户态 `do_exit`、内核态 panic |
 | `kern/mm/vmm.c` | 实现 `cow_copy_page` 与 `do_pgfault`；`dup_mmap` 改 `share=1` |
 | `kern/mm/pmm.c` | `copy_range(share=1)` 子进程 `(perm & ~PTE_W) | PTE_COW`、父进程清 W 置 COW + 刷 TLB |
+| `Makefile` | `build-cowtest` 自动加 `-DCOW_ENABLE`；`TOUCH_FILES` 增加 `kern/mm/vmm.c` |
 | `user/cowtest.c` | 新增 COW 正确性测试与 dirtycow 演示 |
 
 #### dirtycow 错误模拟与解决方案
@@ -1606,6 +1611,8 @@ dirtycow reproduced: parent sees child value 0x2222
 注意：Makefile 不跟踪 `DEFS` 变化，切换构建前必须先 `make clean`。
 
 为方便复现，`Makefile` 增加了两个短目标：`make cow`（clean + build-cowtest + 运行）和 `make cow-race`（clean + build-cowtest DEFS+=-DCOW_RACE_DEMO + 运行）。
+
+普通构建和 `make grade` 关闭 COW（`share=0`）；只有 `build-cowtest` / `make cow` / `make cow-race` 通过 `-DCOW_ENABLE` 打开。用 gdb 在 `copy_range` 上验证：`build-exit` 的 `share=0`，`build-cowtest` 的 `share=1`。
 
 ---
 

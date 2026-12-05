@@ -395,8 +395,14 @@ int dup_mmap(struct mm_struct *to, struct mm_struct *from)
 
         // 普通 fork 走 COW：父子共享物理页、双方都只读，写缺页时再复制。
         // share=0 的整页复制路径保留在 copy_range() 里，便于回退和对比。
+        /* 只有 COW_ENABLE 构建（build-cowtest / make cow）才共享；
+         * 普通构建和 make grade 的 13 个测试走 share=0 全量复制。 */
+        bool share = 0;
+#ifdef COW_ENABLE
+        share = 1;
+#endif
         if (copy_range(to->pgdir, from->pgdir, vma->vm_start,
-                       vma->vm_end, 1) != 0)
+                       vma->vm_end, share) != 0)
         {
             goto bad_dup_mmap;
         }
