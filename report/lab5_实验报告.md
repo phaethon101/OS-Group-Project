@@ -1429,7 +1429,7 @@ ucore 采用 Link-in-Kernel：用户程序在编译期由 `ld -T tools/user.ld` 
 
 #### 调试方法
 
-在 `lab5_组员版/lab5` 下用 `make build-exit` 生成带调试信息的 `bin/kernel` 与 `obj/__user_exit.out`，QEMU 以 `-s -S` 冻结在第一条指令，gdb 通过 `target remote :1234` 连接。由于 ucore 采用 Link-in-Kernel，`bin/kernel` 的符号表里只有内核符号，必须先：
+在 `lab5_组员版/lab5` 下用 `make clean && make debug`（默认构建，`user_main` 执行 `exit`）生成带调试信息的 `bin/kernel` 与 `obj/__user_exit.out`；QEMU 由 `make debug` 以 `-s -S` 冻结在第一条指令，gdb 用 `make gdb` 通过 `target remote :1234` 连接。由于 ucore 采用 Link-in-Kernel，`bin/kernel` 的符号表里只有内核符号，必须先：
 
 ```gdb
 add-symbol-file obj/__user_exit.out
@@ -1443,7 +1443,7 @@ add-symbol-file obj/__user_exit.out
 |---|---|---|
 | 用户态 `syscall` 入口 | `0x8000d8` | `a0=30`（`SYS_putc`）、`a1=73`（'I'）、`sp=0x7ffffee0` |
 | `ecall` 之前 | `0x800104` | `a0=30`、`a1=73`、`sp=0x7ffffe50` |
-| 内核 `syscall` 入口 | `0xffffffffc020533a` | `pid=2`、`cause=8`、`epc=0x800108`、`a0=0x1e`、`a1=0x49`、`sp=0x7ffffe50`、`status=0x...6020` |
+| 内核 `syscall` 入口 | `0xffffffffc0205382` | `pid=2`、`cause=8`、`epc=0x800108`、`a0=0x1e`、`a1=0x49`、`sp=0x7ffffe50`、`status=0x...6020` |
 | `sret` 之前 | `0xffffffffc0200f04` | `tf->epc=0x800108`、`tf->status=0x...6020`、`sp=0x7ffffe50` |
 | `sret` 之后 | `0x800108` | `sepc=0x800108`、`sstatus=0x...6022`（`SIE=1, SPIE=1, SPP=0`） |
 
@@ -1453,6 +1453,61 @@ add-symbol-file obj/__user_exit.out
 - `exception_handler` 在调 `syscall()` 前执行 `tf->epc += 4`，所以内核看到的 `epc=0x800108`（`ecall` 的下一条）；
 - `sret` 之后 `sepc=0x800108`、`SIE` 恢复为 1、`SPP=0`，PC 回到用户态，完整走通 U→S→U；
 - 在 U 态执行 `p current->pid` 会报 `Cannot access memory`——U 态无权读内核页，反过来印证已经回到用户态。
+
+#### 实测截图
+
+以下截图来自 `make debug` + `make gdb` 的默认构建（`bin/kernel` 的 `syscall` 在 `0xffffffffc0205382`）。每一步都标了“这条信息代表什么”。
+
+**图 1：加载用户符号，停在 U 态 `syscall` 入口**
+
+![图 1：用户态 syscall 入口](images/gdb_01_user_syscall.png)
+
+- `add-symbol-file obj/__user_exit.out`：用户程序是 Link-in-Kernel 的二进制 blob，`bin/kernel` 的符号表里没有用户库符号，必须手动加载；
+- `break *0x8000d8`：用户库 `syscall()` 的入口；
+- `num=30`：系统调用号放在 a0，30 是 `SYS_putc`；
+- `a1=0x49`：第一个参数，73 是字符 `'I'`（`exit` 程序的第一行输出）；
+- `a2=0x8009c8`：第二个参数，这里是 printf 的 `va_list` 指针；
+- `sp=0x7ffffee0`：用户栈指针，还在 U 态。
+
+**图 2：停在 `ecall` 之前**
+
+![图 2：ecall 之前](images/gdb_02_ecall.png)
+
+- `pc=0x800104`：`ecall` 指令的地址；`x/1i $pc` 显示 `ecall`，确认没停错；
+- `sp=0x7ffffe50`：C 函数序言调整后的用户栈；
+- `a0=0x1e`、`a1=0x49`：调用号和参数已经按 ABI 放好，`ecall` 本身不带参数；
+- `ecall` 是固定 4 字节指令，所以下一条是 `0x800108`。
+
+**图 3：进入内核 `syscall`（trap 之后）**
+
+![图 3：内核 syscall 入口](images/gdb_03_kernel_syscall.png)
+
+- `cause=8`：`CAUSE_USER_ECALL`，说明这次陷入来自 U 态的 `ecall`；
+- `epc=0x800108`：硬件保存的 `sepc` 是 `0x800104`，`exception_handler` 在调 `syscall()` 前执行了 `tf->epc += 4`，所以内核看到的是下一条；
+- `a0=0x1e`、`a1=0x49`、`sp=0x7ffffe50`：`SAVE_ALL` 把用户寄存器完整保存进了 trapframe，内核可以直接按 `struct trapframe` 取参数；
+- `status=0x8000000000046020`：`SPP=0`（陷入前是 U 态）、`SPIE=1`、`SIE=0`（进内核先关中断）；
+- `bt`：`syscall ← exception_handler ← trap_dispatch ← trap ← __alltraps`，就是 U→S 的入口链。
+
+**图 4：`sret` 之前（准备返回 U 态）**
+
+![图 4：sret 之前](images/gdb_04_sret.png)
+
+- `__trapret+108`：`RESTORE_ALL` 已经恢复完通用寄存器和 `sstatus/sepc`，停在这条 `sret`；
+- `tf->epc=0x800108`：`sret` 会把 `PC` 设成这个值；
+- `tf->status=0x8000000000046020`：`SPP=0`，所以 `sret` 回 U 态；`SPIE=1`，所以返回后开中断；
+- `disable`：先把前面的用户/内核断点关掉，避免 `sret` 之后又被它们拦住。
+
+**图 5：`sret` 之后，回到 U 态 `0x800108`**
+
+![图 5：sret 之后](images/gdb_05_after_sret.png)
+
+- `pc=0x800108`：`ecall` 的下一条，说明已经从内核返回用户程序；
+- `sp=0x7ffffe50`：用户栈恢复；
+- `sepc=0x800108`：`sret` 用 `sepc` 作为返回地址；
+- `sstatus=0x8000000000046022`：`SIE=1`（开中断）、`SPIE=1`、`SPP=0`（U 态）；
+- `num=0, num@entry=30`：gdb 显示的是函数入口参数 30，但寄存器 a0 已经被 `syscall` 的返回值 0 覆盖（`putc` 返回 0），所以当前 `num` 显示 0。
+
+> 这些地址来自“当前这份默认构建”。如果改了代码或重新构建，用 `nm bin/kernel`、`objdump -d obj/__user_exit.out` 重新确认。
 
 #### QEMU 侧：TCG 如何处理 ecall / sret
 
