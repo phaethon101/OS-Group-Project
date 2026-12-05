@@ -1422,7 +1422,23 @@ ucore 采用 Link-in-Kernel：用户程序在编译期由 `ld -T tools/user.ld` 
 - **注入测试**：`tools/inject.py` 把 `test_lab5_process_create` 注入 `proc_init` 尾、`test_lab5_syscall/process_control` 注入 `init_main` 头。
 - **全量评分**：`make grade`（13 个用户程序，每个 10 分，共 130 分）。
 
-### 5.2 `make qemu` 输出（hello）
+### 5.2 hello 输出
+
+**普通构建（`make build-hello`，无注入、无 `DEBUG_GRADE`）：**
+
+```
+++ setup timer interrupts
+kernel_execve: pid = 2, name = "hello".
+Hello world!!.
+I am process 2.
+hello pass.
+all user-mode processes have quit.
+init check memory pass.
+
+lab5: all checks passed, shutting down QEMU...
+```
+
+**grade 注入 + `DEBUG_GRADE` 构建（`make grade` 实际使用的形式）：**
 
 ```
 [Test Process Create] PASS
@@ -1434,11 +1450,13 @@ I am process 2.
 hello pass.
 all user-mode processes have quit.
 init check memory pass.
+100 ticks
+End of Test.
 kernel panic at kern/trap/trap.c:26:
     EOT: kernel seems ok.
 ```
 
-最后一行是 `DEBUG_GRADE` 下 100 tick 后的预期 panic。
+说明：`[Test ...] PASS` 三行由 `tools/inject.py` 在 `make grade` 时注入，普通构建没有；`100 ticks`、`End of Test.` 和 EOT panic 由 `-DDEBUG_GRADE` 的 `print_ticks()` 触发，是 grade 的停止信号。普通 `make qemu` 在 `init check memory pass.` 后打印关机提示并让 QEMU 退出。
 
 ### 5.3 `make grade` 输出
 
