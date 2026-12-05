@@ -15,7 +15,7 @@
 | 成员 | 负责的练习/模块 |
 |------|----------------|
 | 2411204-孙唯源 | 功能模块一：用户态系统调用（`exception_handler` / `syscall` / 9 个 `sys_*`） |
-| 2410621-辛梓晗 | 功能模块二：创建并加载第一个用户进程（`alloc_proc` / `kernel_thread` / `init_main` / `user_main` / `kernel_execve` / `do_execve` / `load_icode` / `do_wait`）；P0 迁移；Challenge（COW）；统稿与验证 |
+| 2410621-辛梓晗 | 功能模块二：创建并加载第一个用户进程（`alloc_proc` / `kernel_thread` / `init_main` / `user_main` / `kernel_execve` / `do_execve` / `load_icode` / `do_wait`）；P0 迁移；Challenge（COW）；分支任务（gdb 调试）；统稿与验证 |
 | 2412243-曹珂瑜 | 功能模块三：复制用户进程（`do_fork` / `copy_mm` / `dup_mmap` / `copy_range`）；功能模块四：其余系统调用（`do_exit` / `do_yield` / `do_kill`） |
 
 实验报告如何分工：
@@ -1414,6 +1414,102 @@ ucore 采用 Link-in-Kernel：用户程序在编译期由 `ld -T tools/user.ld` 
 
 ---
 
+### 分支任务：gdb 调试系统调用以及返回
+
+**负责人：** 2410621-辛梓晗
+
+#### 调试方法
+
+在 `lab5_组员版/lab5` 下用 `make build-exit` 生成带调试信息的 `bin/kernel` 与 `obj/__user_exit.out`，QEMU 以 `-s -S` 冻结在第一条指令，gdb 通过 `target remote :1234` 连接。由于 ucore 采用 Link-in-Kernel，`bin/kernel` 的符号表里只有内核符号，必须先：
+
+```gdb
+add-symbol-file obj/__user_exit.out
+```
+
+才能对用户库/用户程序下源码断点（否则 `b user/libs/syscall.c:26` 会报 `No source file named`）。
+
+#### 实测记录
+
+| 阶段 | PC | 关键寄存器/状态 |
+|---|---|---|
+| 用户态 `syscall` 入口 | `0x8000d8` | `a0=30`（`SYS_putc`）、`a1=73`（'I'）、`sp=0x7ffffee0` |
+| `ecall` 之前 | `0x800104` | `a0=30`、`a1=73`、`sp=0x7ffffe50` |
+| 内核 `syscall` 入口 | `0xffffffffc020533a` | `pid=2`、`cause=8`、`epc=0x800108`、`a0=0x1e`、`a1=0x49`、`sp=0x7ffffe50`、`status=0x...6020` |
+| `sret` 之前 | `0xffffffffc0200f04` | `tf->epc=0x800108`、`tf->status=0x...6020`、`sp=0x7ffffe50` |
+| `sret` 之后 | `0x800108` | `sepc=0x800108`、`sstatus=0x...6022`（`SIE=1, SPIE=1, SPP=0`） |
+
+关键结论：
+
+- `cause=8` 对应 `CAUSE_USER_ECALL`；`status` 的 `SPP=0` 说明陷入前是 U 态、`SIE=0` 说明陷入后关中断；
+- `exception_handler` 在调 `syscall()` 前执行 `tf->epc += 4`，所以内核看到的 `epc=0x800108`（`ecall` 的下一条）；
+- `sret` 之后 `sepc=0x800108`、`SIE` 恢复为 1、`SPP=0`，PC 回到用户态，完整走通 U→S→U；
+- 在 U 态执行 `p current->pid` 会报 `Cannot access memory`——U 态无权读内核页，反过来印证已经回到用户态。
+
+#### QEMU 侧：TCG 如何处理 ecall / sret
+
+QEMU 6.2 的 RISC-V 特权指令翻译在 `target/riscv/insn_trans/trans_privileged.c.inc`：
+
+```c
+static bool trans_ecall(DisasContext *ctx, arg_ecall *a)
+{
+    /* always generates U-level ECALL, fixed in do_interrupt handler */
+    generate_exception(ctx, RISCV_EXCP_U_ECALL);
+    return true;
+}
+
+static bool trans_sret(DisasContext *ctx, arg_sret *a)
+{
+    tcg_gen_movi_tl(cpu_pc, ctx->base.pc_next);
+    if (has_ext(ctx, RVS)) {
+        gen_helper_sret(cpu_pc, cpu_env, cpu_pc);
+        tcg_gen_exit_tb(NULL, 0); /* no chaining */
+        ctx->base.is_jmp = DISAS_NORETURN;
+    } else {
+        return false;
+    }
+    return true;
+}
+```
+
+流程：
+
+1. `ecall` 被翻译成 `generate_exception()`，后者生成 `gen_helper_raise_exception()`；
+   helper 把 `cs->exception_index` 置为 `RISCV_EXCP_U_ECALL`，再 `cpu_loop_exit_restore()`
+   退出当前翻译块，回到 QEMU 的 CPU 主循环。
+2. 主循环调用 `riscv_cpu_do_interrupt()`（`target/riscv/cpu_helper.c`），按异常类型
+   设置 `sepc/scause`、更新 `mstatus` 的 `SPP/SPIE/SIE`、把 `pc` 设为 `stvec`，
+   切换到 S 态——这就是 gdb 里 `cause=8`、`status=0x...6020` 的来源。
+3. `sret` 由 `gen_helper_sret()` 处理，并强制 `tcg_gen_exit_tb(NULL, 0)`（`no chaining`），
+   因为 sret 会改变 PC 和特权级，当前 TB 不能继续链下去；helper 按 `SPP` 更新特权级、
+   `SIE/SPIE/SPP`，把 `pc` 设为 `sepc`，主循环从新 PC 重新取指。
+4. 这正是 **TCG（Tiny Code Generator）** 的工作方式：guest 指令先翻译成 TCG IR，
+   再生成宿主代码；`ecall/sret` 这类会改变 CPU 状态/控制流的指令，落到 C helper +
+   退出 TB，由主循环完成体系结构相关的状态更新。
+
+另外用 QEMU 的 `-d in_asm -D <log>` 直接抓了 TCG 翻译日志：`0x800104: ecall` 和
+`0xffffffffc0200f04: sret` 都出现在某个 TB 的最后一条，紧跟着 `IN:` 开始新 TB——
+这与 `trans_ecall` 的 helper 退出、`trans_sret` 的 `tcg_gen_exit_tb(NULL, 0)` 行为一致，
+也从模拟器侧印证了“ecall/sret 会结束当前翻译块”。
+
+#### 与 lab2 双重 gdb 的联系
+
+lab2 调地址翻译时，在“页表遍历的必经之路”下断点，观察 QEMU 如何用软件模拟硬件查页表；
+这次在 `ecall/sret` 上下断点，观察 QEMU 如何模拟特权级切换。两者本质相同：都在观察
+**TCG 翻译 + helper 调用 + CPU 主循环**这条“软件模拟硬件”的路径，只是一个落在内存管理，
+一个落在异常/特权级。
+
+#### 说明与踩坑
+
+- 本机 `/usr/bin/qemu-system-riscv64` 是 stripped 的 6.2 二进制，且没有安装 dbgsym，
+  因此“第二个 gdb attach 到 QEMU 进程、在 QEMU 源码里下断点”无法在本环境真正执行；
+  我们改为 guest gdb 观测 + 直接阅读 QEMU 6.2 源码解释流程。
+- `b user/libs/syscall.c:26` 报 `No source file named`：需要 `add-symbol-file obj/__user_exit.out`。
+- `b syscall` 会命中内核的 `syscall`（同名符号），用户库的 `syscall` 要用地址或
+  `break user/libs/syscall.c:15`。
+- 单步 `sret` 后 gdb 显示的 PC 有歧义，改为在 `0x800108` 下断点再 `continue`，能确定回到 U 态。
+- 向大模型提问并解决的点：Link-in-Kernel 与用户符号表加载、QEMU 6.2 `ecall/sret` 的关键函数、
+  为什么 `sret` 后要 `exit_tb`。
+
 ## 五、测试与验证
 
 ### 5.1 测试方法
@@ -1504,6 +1600,8 @@ dirtycow reproduced: parent sees child value 0x2222
 回归：`make grade` → `Total Score: 130/130`。
 
 注意：Makefile 不跟踪 `DEFS` 变化，切换构建前必须先 `make clean`。
+
+为方便复现，`Makefile` 增加了两个短目标：`make cow`（clean + build-cowtest + 运行）和 `make cow-race`（clean + build-cowtest DEFS+=-DCOW_RACE_DEMO + 运行）。
 
 ---
 

@@ -213,9 +213,29 @@ TARGETS: $(TARGETS)
 
 QEMUOPTS = -hda $(UCOREIMG) -drive file=$(SWAPIMG),media=disk,cache=writeback
 
-.PHONY: qemu spike
+.PHONY: qemu spike cow cow-race
 qemu: $(UCOREIMG) $(SWAPIMG) $(SFSIMG)
 #	$(V)$(QEMU) -kernel $(UCOREIMG) -nographic
+	$(V)$(QEMU) \
+		-machine virt \
+		-nographic \
+		-bios default \
+		-device loader,file=$(UCOREIMG),addr=0x80200000
+
+# Short commands: make cow / make cow-race.
+# Each target runs make clean first because Makefile does not track DEFS changes.
+cow:
+	$(V)$(MAKE) clean
+	$(V)$(MAKE) build-cowtest
+	$(V)$(QEMU) \
+		-machine virt \
+		-nographic \
+		-bios default \
+		-device loader,file=$(UCOREIMG),addr=0x80200000
+
+cow-race:
+	$(V)$(MAKE) clean
+	$(V)$(MAKE) build-cowtest "DEFS+=-DCOW_RACE_DEMO"
 	$(V)$(QEMU) \
 		-machine virt \
 		-nographic \
