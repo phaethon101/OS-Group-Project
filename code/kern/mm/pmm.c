@@ -425,36 +425,46 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
         // 只复制父进程中已经有效映射的页面
         if (*ptep & PTE_V)
         {
-            uint32_t perm = (*ptep & PTE_USER);
+            uint32_t user_perm = (*ptep & PTE_USER);
             struct Page *page = pte2page(*ptep);
+            bool was_writable = (user_perm & PTE_W) != 0;
+            bool was_cow = (*ptep & PTE_COW) != 0;
 
             if (share)
             {
-                // COW：子进程与父进程共享同一个物理页，但子进程必须是只读映射，
-                // 否则子进程的写会绕过缺页处理直接改到共享页上。
-                if (page_insert(to, page, addr, perm & ~PTE_W) != 0)
+                /* COW：子进程共享父页，父子两侧都标 COW 并降为只读；
+                 * 已经在 COW 状态的页继续共享，代码段等真只读页不标 COW。 */
+                uint32_t child_perm = user_perm & ~PTE_W;
+                if (was_writable || was_cow)
+                {
+                    child_perm |= PTE_COW;
+                }
+                if (page_insert(to, page, addr, child_perm) != 0)
                 {
                     goto bad_copy_range;
                 }
-                // 父进程侧同样要降为只读，而且必须刷 TLB：
-                // 只清子进程的 W 会让父进程继续写共享页，子进程随后看到被改的数据。
-                // 代码段等本来就没有 PTE_W 的页无需改动，也不用刷 TLB。
-                if (*ptep & PTE_W)
+                if (was_writable)
                 {
-                    *ptep &= ~PTE_W;
+                    *ptep = (*ptep & ~PTE_W) | PTE_COW;
                     tlb_invalidate(from, addr);
                 }
             }
             else
             {
-                // 分配新物理页，拷贝父进程页面内容后建立子进程映射
+                /* share=0：全量复制；如果父页是 COW 页，子进程拿到的是
+                 * 可写私有副本，不能把 COW 位一起复制过去。 */
+                uint32_t copy_perm = user_perm;
+                if (was_cow)
+                {
+                    copy_perm = (user_perm & ~PTE_COW) | PTE_W;
+                }
                 struct Page *npage = alloc_page();
                 if (npage == NULL)
                 {
                     goto bad_copy_range;
                 }
                 memcpy(page2kva(npage), page2kva(page), PGSIZE);
-                if (page_insert(to, npage, addr, perm) != 0)
+                if (page_insert(to, npage, addr, copy_perm) != 0)
                 {
                     free_page(npage);
                     goto bad_copy_range;

@@ -1306,43 +1306,46 @@ lab5 的 Challenge 要求：fork 时把父进程用户空间设为只读、子�
 
 #### 设计
 
-**COW 的判定**：不引入 `PTE_SOFT` 或 `Page.flags` 标记，只看两件事——地址属于 `VM_WRITE` 的 vma；PTE 有效（`PTE_V`）但 `PTE_W=0`。本实验没有 `mprotect`，所以“可写 vma + 只读 PTE”只可能是 fork 造成的 COW 页；代码段等真只读 vma（没有 `VM_WRITE`）写缺页仍按非法访问处理。
+**COW 的判定**：在 PTE 的 RSW 位（bit 8）定义 `PTE_COW = 0x100`。fork 时对可写页，父、子 PTE 都清 `PTE_W` 并置 `PTE_COW`；`do_pgfault` 只对 `PTE_COW=1` 的页做 COW 复制，`ref==1` 时清 `PTE_COW` 并恢复 `PTE_W`。代码段等真只读页不置 `PTE_COW`，写缺页仍按非法访问处理。
 
 **fork 时**：`copy_mm` 的普通 fork 分支 → `dup_mmap` → `copy_range(share=1)`：
 
-- 子进程用 `perm & ~PTE_W` 共享父页，`page_insert` 把页引用 +1；
-- 父进程的 PTE 若原本有 `PTE_W`，清掉并 `tlb_invalidate`；
-- 代码段等本来只读的页不动权限；
-- `share=0` 的全量复制路径保留，作为回退/对比。
+- 子进程用 `(perm & ~PTE_W) | PTE_COW` 共享父页，`page_insert` 把页引用 +1；
+- 父进程的 PTE 若原本有 `PTE_W`，清掉 `PTE_W`、置 `PTE_COW`，并 `tlb_invalidate`；
+- 已经是 COW 的页继续共享时保留 `PTE_COW`；
+- 代码段等本来只读的页不置 `PTE_COW`；
+- `share=0` 的全量复制路径保留，并显式去掉 `PTE_COW`、恢复可写。
 
 **写缺页时**：`exception_handler` 接 `CAUSE_STORE_PAGE_FAULT`，`do_pgfault`：
 
 - 校验 vma、PTE；
+- 只有 `PTE_COW=1` 的写缺页才进入 COW，真只读页返回 `-E_INVAL`；
 - 关中断临界区内以 `page_ref` 为唯一判据：
-  - `ref==1`：只剩自己，直接 `*ptep |= PTE_W` + 刷 TLB；
-  - `ref>1`：`alloc_page` + `memcpy` + 按 vma 权限 `page_insert`（旧页 ref--）；
+  - `ref==1`：清 `PTE_COW`、恢复 `PTE_W` + 刷 TLB；
+  - `ref>1`：`alloc_page` + `memcpy` + 按 vma 权限 `page_insert`（新 PTE 不带 `PTE_COW`，旧页 ref--）；
 - **不改 `epc`**，`sret` 回去重试原 store。
 
 **关键不变量**：
 
 1. 共享页在“复制完成并安装新页”之前，始终不允许有 `PTE_W=1`；
-2. 检查、复制、`page_insert` 在同一个关中断临界区内完成，中间不让出 CPU；
-3. 页的释放只由 `page_ref` 归零触发；
-4. 真只读页（vma 无 `VM_WRITE`）永远不进入 COW 复制。
+2. `PTE_COW=1` 只出现在“可写 vma 的共享页”上；
+3. 检查、复制、`page_insert` 在同一个关中断临界区内完成，中间不让出 CPU；
+4. 页的释放只由 `page_ref` 归零触发；
+5. 真只读页（vma 无 `VM_WRITE`）不置 `PTE_COW`，写缺页返回错误。
 
 #### 状态机
 
-| 状态 | 含义 | `PTE_W` | `page_ref` |
-|---|---|---|---|
-| S0 私有可写 | 只有一个使用者 | 1 | 1 |
-| S1 共享只读 | fork 后父子共享 | 0 | ≥2 |
-| S2 复制中 | 已决定复制、尚未 `page_insert`（瞬时） | 0 | ≥2 |
-| S3 私有可写（写者新页） | 写缺页复制出的新页 | 1 | 1 |
+| 状态 | 含义 | `PTE_W` | `PTE_COW` | `page_ref` |
+|---|---|---|---|---|
+| S0 私有可写 | 只有一个使用者 | 1 | 0 | 1 |
+| S1 共享只读 | fork 后父子共享 | 0 | 1 | ≥2 |
+| S2 复制中 | 已决定复制、尚未 `page_insert`（瞬时） | 0 | 1 | ≥2 |
+| S3 私有可写（写者新页） | 写缺页复制出的新页 | 1 | 0 | 1 |
 
 ```
-S0 --fork(share=1)--> S1（父子 PTE 都清 W，ref+1）
-S1 --写缺页, ref==1--> S0（直接恢复 W，不复制）
-S1 --写缺页, ref>1 --> S2（alloc+memcpy）--page_insert--> S3；旧页 ref-1
+S0 --fork(share=1)--> S1（父子 PTE 清 W、置 COW，ref+1）
+S1 --写缺页, ref==1--> S0（清 COW、恢复 W，不复制）
+S1 --写缺页, ref>1 --> S2（alloc+memcpy）--page_insert--> S3（新 PTE 无 COW）；旧页 ref-1
 S1 --fork--> S1（ref 继续加；最后一个写者才复制）
 S1/S3 --exit/unmap--> ref-1；ref==0 时 free_page
 ```
@@ -1351,10 +1354,11 @@ S1/S3 --exit/unmap--> ref-1；ref==0 时 free_page
 
 | 文件 | 改动 |
 |---|---|
+| `kern/mm/mmu.h` | 定义 `PTE_COW = 0x100`（RSW bit 8） |
 | `kern/mm/vmm.h` | 声明 `do_pgfault` |
 | `kern/trap/trap.c` | `exception_handler` 增加 load/store page fault 分支，构造 error_code；失败时用户态 `do_exit`、内核态 panic |
 | `kern/mm/vmm.c` | 实现 `cow_copy_page` 与 `do_pgfault`；`dup_mmap` 改 `share=1` |
-| `kern/mm/pmm.c` | `copy_range(share=1)` 子进程 `perm & ~PTE_W`、父进程清 W + 刷 TLB |
+| `kern/mm/pmm.c` | `copy_range(share=1)` 子进程 `(perm & ~PTE_W) | PTE_COW`、父进程清 W 置 COW + 刷 TLB |
 | `user/cowtest.c` | 新增 COW 正确性测试与 dirtycow 演示 |
 
 #### dirtycow 错误模拟与解决方案

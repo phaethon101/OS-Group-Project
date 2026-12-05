@@ -199,6 +199,7 @@ cow_copy_page(struct mm_struct *mm, struct vma_struct *vma, uintptr_t addr, pte_
 
     // page_insert() 先把新页引用计数加一，再把旧页的引用计数减一；
     // 旧页只有在最后一个使用者退出时才会真正回收。
+    perm &= ~PTE_COW;
     if (page_insert(mm->pgdir, npage, addr, perm) != 0)
     {
         free_page(npage);
@@ -259,6 +260,16 @@ int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)
         return -E_INVAL;
     }
 
+    // 写缺页：PTE 已可写说明是伪缺页；没有 COW 标记说明是真只读页。
+    if (*ptep & PTE_W)
+    {
+        return 0;
+    }
+    if (!(*ptep & PTE_COW))
+    {
+        return -E_INVAL;
+    }
+
     // (5) 关中断后以 page_ref 为唯一判据：只剩一个使用者就恢复 W，
     //     仍被共享才复制。检查、复制、page_insert 必须整体原子。
     local_intr_save(intr_flag);
@@ -268,7 +279,7 @@ int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)
         // 快速路径：没有其它进程共享该页，直接把 PTE 恢复成可写
         if (page_ref(page) == 1)
         {
-            *ptep |= PTE_W;
+            *ptep = (*ptep & ~PTE_COW) | PTE_W;
             tlb_invalidate(mm->pgdir, addr);
             local_intr_restore(intr_flag);
             return 0;
@@ -286,7 +297,7 @@ int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)
         if ((error_code & 0x2) &&
             ((addr & ~(uintptr_t)(PGSIZE - 1)) == COW_RACE_DEMO_ADDR))
         {
-            *ptep |= PTE_W;
+            *ptep = (*ptep & ~PTE_COW) | PTE_W;
             tlb_invalidate(mm->pgdir, addr);
             local_intr_restore(intr_flag);
             schedule(); /* 模拟被抢占：让其它进程在窗口内访问共享页 */
