@@ -1335,6 +1335,25 @@ lab5 的 Challenge 要求：fork 时把父进程用户空间设为只读、子�
 4. 页的释放只由 `page_ref` 归零触发；
 5. 真只读页（vma 无 `VM_WRITE`）不置 `PTE_COW`，写缺页返回错误。
 
+#### 一次 COW 的完整过程
+
+以父进程的一个私有可写页 X（`ref=1`，PTE 为 `V|R|W|U`）为例：
+
+1. **fork**：`copy_mm → dup_mmap → copy_range(share=1)`
+   - 子 PTE：`(perm & ~PTE_W) | PTE_COW`，映射同一物理页 X，`ref` 1→2；
+   - 父 PTE：`(*ptep & ~PTE_W) | PTE_COW`，刷 TLB；
+   - 结果：父子都只读且带 COW，`ref=2`。
+2. **读**：父子都直接读 X，不触发异常。
+3. **子写 X**：触发 store page fault（`cause=0xf`、`stval=地址`）；trapframe 保存现场；`do_pgfault` 看到 `PTE_COW=1`、vma 可写。
+4. **ref>1**：分配新页 Y，`memcpy(Y, X)`，`page_insert(child, Y, W=1)`：
+   - 子 PTE 指向 Y，`W=1`，COW 清除，Y.ref=1；
+   - X 的 PTE 被替换，X.ref 2→1，父仍映射 X。
+5. **sret 重试**：回到同一条 store；这次子 PTE `W=1`，写入 Y，父的 X 不受影响。
+6. **父写 X**：父 PTE 仍 `W=0, COW=1`，但 X.ref=1，走快速路径：清 COW、置 W，不复制。
+7. **exit**：各自 unmap，`page_ref` 归零才 free。
+
+一句话：**fork 只做“共享 + 标 COW + 清 W”，第一次写才复制；复制后写者拿到新页，另一方在下一次写时走快速路径恢复 W。**
+
 #### 状态机
 
 以下状态只适用于 `COW_ENABLE` 构建（`build-cowtest` / `make cow`）；普通构建走 `share=0`，不出现 S1。
@@ -1365,6 +1384,56 @@ S1/S3 --exit/unmap--> ref-1；ref==0 时 free_page
 | `kern/mm/pmm.c` | `copy_range(share=1)` 子进程 `perm` 去掉 W 再置 `PTE_COW`、父进程清 W 置 COW + 刷 TLB |
 | `Makefile` | `build-cowtest` 自动加 `-DCOW_ENABLE`；`TOUCH_FILES` 增加 `kern/mm/vmm.c` |
 | `user/cowtest.c` | 新增 COW 正确性测试与 dirtycow 演示 |
+
+#### COW 的页类型
+
+| 页类型 | 是否 COW | 原因 |
+|---|---|---|
+| 可写数据段、bss、用户栈 | 是 | vma 有 `VM_WRITE`，fork 时标 COW |
+| 代码段、只读数据 | 只共享只读，不标 COW | vma 没有 `VM_WRITE`，写缺页按非法访问处理 |
+| 内核页 | 不参与 | 不在用户 mm/vma |
+| `CLONE_VM` 线程 | 不参与 | 共享整个 mm，不走 `dup_mmap` |
+
+#### COW 实例与解读
+
+**实例类型**
+
+| 实例 | 构建 | COW | 预期 |
+|---|---|---|---|
+| `cowtest` | `-DCOW_ENABLE` | 开 | 5 组用例通过，`cowtest pass.` |
+| `cow-race` | `-DCOW_ENABLE -DCOW_RACE_DEMO` | 开（演示错误） | `dirtycow reproduced...` |
+| `exit` / 13 个 grade 用例 | 默认构建 | 关（`share=0`） | 正常 fork/exit，`130/130` |
+| `init_main` / 内核线程 | 默认 | 不参与 | `mm=NULL` |
+
+**cowtest 的 5 组用例**
+
+| 用例 | 验证内容 |
+|---|---|
+| [1] 父子写隔离 | 子写父读旧值、父写子读旧值 |
+| [2] 多页/多次写 | 4 页分别触发 COW，同页连续写只复制一次 |
+| [3] 父先写 | 父写时也走 COW，子仍读旧值 |
+| [4] fork 后再 fork | 孙进程写不影响子/父 |
+| [5] demo 地址隔离 | 在 dirtycow 演示同一地址上验证正常构建不写穿 |
+
+**图 1：`cow-race` 输出（COW 开 + 演示错误）**
+
+![图 1：cow-race 输出](images/cow_race_output.png)
+
+- `kernel_execve: pid = 2, name = "cowtest".`：`user_main` 通过 `kernel_execve` 装入 cowtest；
+- `dirtycow reproduced: parent sees child value 0x2222`：只有 `COW_RACE_DEMO` 构建才会出现，说明父子共享页被写穿；
+- `all user-mode processes have quit.` / `init check memory pass.`：`init_main` 的 `do_wait` 与自检；
+- `lab5: all checks passed, shutting down QEMU...`：普通构建收尾，主动关机。
+
+**图 2：`exit` 输出（COW 关，默认构建）**
+
+![图 2：exit 输出（COW 关）](images/exit_cow_off_output.png)
+
+- `kernel_execve: pid = 2, name = "exit".`：默认 `user_main` 执行 `exit`；
+- `I am the parent...`、`I am parent, fork a child pid 3`、`I am the child.`、`waitpid 3 ok.`：`exit` 程序的 fork/wait 流程；父子打印顺序由调度决定；
+- 没有 `dirtycow reproduced`，说明没有走 COW 演示路径（默认构建 `share=0`，全量复制）；
+- `all user-mode processes have quit.` / `init check memory pass.`：所有用户进程退出、init 自检通过。
+
+> 两张图的 `etext`/footprint 不同，是因为构建宏（`COW_ENABLE` / `COW_RACE_DEMO`）不同；截图只用于说明输出差异，不用于比较 kernel 大小。
 
 #### dirtycow 错误模拟与解决方案
 
