@@ -430,10 +430,19 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
 
             if (share)
             {
-                // 共享物理页，page_insert 会为子进程的映射增加页引用计数
-                if (page_insert(to, page, addr, perm) != 0)
+                // COW：子进程与父进程共享同一个物理页，但子进程必须是只读映射，
+                // 否则子进程的写会绕过缺页处理直接改到共享页上。
+                if (page_insert(to, page, addr, perm & ~PTE_W) != 0)
                 {
                     goto bad_copy_range;
+                }
+                // 父进程侧同样要降为只读，而且必须刷 TLB：
+                // 只清子进程的 W 会让父进程继续写共享页，子进程随后看到被改的数据。
+                // 代码段等本来就没有 PTE_W 的页无需改动，也不用刷 TLB。
+                if (*ptep & PTE_W)
+                {
+                    *ptep &= ~PTE_W;
+                    tlb_invalidate(from, addr);
                 }
             }
             else

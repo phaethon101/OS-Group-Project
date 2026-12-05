@@ -52,6 +52,9 @@ int mm_map(struct mm_struct *mm, uintptr_t addr, size_t len, uint32_t vm_flags,
            struct vma_struct **vma_store);
 int mm_unmap(struct mm_struct *mm, uintptr_t addr, size_t len);
 int dup_mmap(struct mm_struct *to, struct mm_struct *from);
+// 缺页处理入口：COW 的快速路径/复制路径/错误路径都在这里完成。
+// error_code bit0=1 表示写缺页（store），bit1=1 表示异常发生在用户态。
+int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr);
 void exit_mmap(struct mm_struct *mm);
 uintptr_t get_unmapped_area(struct mm_struct *mm, size_t len);
 int mm_brk(struct mm_struct *mm, uintptr_t addr, size_t len);

@@ -158,8 +158,9 @@ static size_t instruction_length(uintptr_t epc)
  * lab3 的版本只处理内核自己的非法指令与断点；lab5 增加用户态系统调用分支：
  * 用户程序执行 ecall 后 scause = CAUSE_USER_ECALL，交给 syscall() 分发。
  *
- * 无论哪个分支，处理完都必须把 tf->epc 推进到下一条指令，
- * 否则 sret 回去会重新执行同一条指令，形成异常死循环。
+ * ecall/非法指令/断点分支处理完必须推进 tf->epc，否则 sret 回去会重新
+ * 执行同一条指令，形成异常死循环；缺页异常是例外：epc 必须保持不变，
+ * 让 sret 回到出错指令重试。
  * */
 void exception_handler(struct trapframe *tf)
 {
@@ -179,6 +180,32 @@ void exception_handler(struct trapframe *tf)
         cprintf("Breakpoint at 0x%016lx\n", tf->epc);
         tf->epc += instruction_length(tf->epc);
         break;
+    case CAUSE_LOAD_PAGE_FAULT:
+    case CAUSE_STORE_PAGE_FAULT:
+    {
+        /* 缺页与 ecall 不同：绝不能推进 epc，处理成功后必须回到原指令重试。
+         * error_code bit0=1 表示写缺页（store），bit1=1 表示异常来自用户态。 */
+        uint32_t error_code = (tf->cause == CAUSE_STORE_PAGE_FAULT ? 0x1 : 0x0) |
+                              (trap_in_kernel(tf) ? 0x0 : 0x2);
+        // current 可能还没建立（极早期异常），此时 mm 传 NULL 让 do_pgfault 拒绝
+        struct mm_struct *mm = (current == NULL) ? NULL : current->mm;
+        int ret = do_pgfault(mm, error_code, tf->tval);
+        if (ret != 0)
+        {
+            if (!trap_in_kernel(tf))
+            {
+                /* 用户态非法访问：杀掉当前进程，交给父进程 wait 回收 */
+                do_exit(-E_INVAL);
+            }
+            else
+            {
+                /* 内核态缺页无法安全恢复：打印现场后 panic */
+                print_trapframe(tf);
+                panic("page fault in kernel mode at 0x%016lx", tf->tval);
+            }
+        }
+        break;
+    }
     default:
         /* 未要求具体处理的异常统一兜底输出，便于定位问题 */
         print_trapframe(tf);

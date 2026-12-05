@@ -15,7 +15,7 @@
 | 成员 | 负责的练习/模块 |
 |------|----------------|
 | 2411204-孙唯源 | 功能模块一：用户态系统调用（`exception_handler` / `syscall` / 9 个 `sys_*`） |
-| 2410621-辛梓晗 | 功能模块二：创建并加载第一个用户进程（`alloc_proc` / `kernel_thread` / `init_main` / `user_main` / `kernel_execve` / `do_execve` / `load_icode` / `do_wait`）；P0 迁移；统稿与验证 |
+| 2410621-辛梓晗 | 功能模块二：创建并加载第一个用户进程（`alloc_proc` / `kernel_thread` / `init_main` / `user_main` / `kernel_execve` / `do_execve` / `load_icode` / `do_wait`）；P0 迁移；Challenge（COW）；统稿与验证 |
 | 2412243-曹珂瑜 | 功能模块三：复制用户进程（`do_fork` / `copy_mm` / `dup_mmap` / `copy_range`）；功能模块四：其余系统调用（`do_exit` / `do_yield` / `do_kill`） |
 
 实验报告如何分工：
@@ -23,7 +23,7 @@
 | 成员 | 负责的报告章节 |
 |------|----------------|
 | 2411204-孙唯源 | 三、实验整体逻辑分析；四、功能模块一 |
-| 2410621-辛梓晗 | 二、实验环境；四、功能模块二；五、测试与验证；六、实验总结与收获；统稿 |
+| 2410621-辛梓晗 | 二、实验环境；四、功能模块二；Challenge（COW）；五、测试与验证；六、实验总结与收获；统稿 |
 | 2412243-曹珂瑜 | 四、功能模块三、功能模块四 |
 
 ---
@@ -1296,6 +1296,124 @@ pid 是目标进程 id；current 在内核态；进程哈希表可查；临界�
 ---
 
 
+### Challenge：Copy-on-Write（COW）
+
+**负责人：** 2410621-辛梓晗（全组协作）
+
+#### 题目与目标
+
+lab5 的 Challenge 要求：fork 时把父进程用户空间设为只读、子进程共享父进程的用户页；任一进程写共享页时，内核通过 page fault 察觉并复制出新页，使两个进程各自拥有私有页。同时参考 dirtycow（CVE-2016-5195），在 ucore 中模拟这类错误并给出解决方案和解释，交付实现代码、测试用例和设计报告（含类似有限状态自动机的状态转换）。
+
+#### 设计
+
+**COW 的判定**：不引入 `PTE_SOFT` 或 `Page.flags` 标记，只看两件事——地址属于 `VM_WRITE` 的 vma；PTE 有效（`PTE_V`）但 `PTE_W=0`。本实验没有 `mprotect`，所以“可写 vma + 只读 PTE”只可能是 fork 造成的 COW 页；代码段等真只读 vma（没有 `VM_WRITE`）写缺页仍按非法访问处理。
+
+**fork 时**：`copy_mm` 的普通 fork 分支 → `dup_mmap` → `copy_range(share=1)`：
+
+- 子进程用 `perm & ~PTE_W` 共享父页，`page_insert` 把页引用 +1；
+- 父进程的 PTE 若原本有 `PTE_W`，清掉并 `tlb_invalidate`；
+- 代码段等本来只读的页不动权限；
+- `share=0` 的全量复制路径保留，作为回退/对比。
+
+**写缺页时**：`exception_handler` 接 `CAUSE_STORE_PAGE_FAULT`，`do_pgfault`：
+
+- 校验 vma、PTE；
+- 关中断临界区内以 `page_ref` 为唯一判据：
+  - `ref==1`：只剩自己，直接 `*ptep |= PTE_W` + 刷 TLB；
+  - `ref>1`：`alloc_page` + `memcpy` + 按 vma 权限 `page_insert`（旧页 ref--）；
+- **不改 `epc`**，`sret` 回去重试原 store。
+
+**关键不变量**：
+
+1. 共享页在“复制完成并安装新页”之前，始终不允许有 `PTE_W=1`；
+2. 检查、复制、`page_insert` 在同一个关中断临界区内完成，中间不让出 CPU；
+3. 页的释放只由 `page_ref` 归零触发；
+4. 真只读页（vma 无 `VM_WRITE`）永远不进入 COW 复制。
+
+#### 状态机
+
+| 状态 | 含义 | `PTE_W` | `page_ref` |
+|---|---|---|---|
+| S0 私有可写 | 只有一个使用者 | 1 | 1 |
+| S1 共享只读 | fork 后父子共享 | 0 | ≥2 |
+| S2 复制中 | 已决定复制、尚未 `page_insert`（瞬时） | 0 | ≥2 |
+| S3 私有可写（写者新页） | 写缺页复制出的新页 | 1 | 1 |
+
+```
+S0 --fork(share=1)--> S1（父子 PTE 都清 W，ref+1）
+S1 --写缺页, ref==1--> S0（直接恢复 W，不复制）
+S1 --写缺页, ref>1 --> S2（alloc+memcpy）--page_insert--> S3；旧页 ref-1
+S1 --fork--> S1（ref 继续加；最后一个写者才复制）
+S1/S3 --exit/unmap--> ref-1；ref==0 时 free_page
+```
+
+#### 实现改动
+
+| 文件 | 改动 |
+|---|---|
+| `kern/mm/vmm.h` | 声明 `do_pgfault` |
+| `kern/trap/trap.c` | `exception_handler` 增加 load/store page fault 分支，构造 error_code；失败时用户态 `do_exit`、内核态 panic |
+| `kern/mm/vmm.c` | 实现 `cow_copy_page` 与 `do_pgfault`；`dup_mmap` 改 `share=1` |
+| `kern/mm/pmm.c` | `copy_range(share=1)` 子进程 `perm & ~PTE_W`、父进程清 W + 刷 TLB |
+| `user/cowtest.c` | 新增 COW 正确性测试与 dirtycow 演示 |
+
+#### dirtycow 错误模拟与解决方案
+
+**Linux 的 dirtycow（CVE-2016-5195）**：`get_user_pages()` 带 `FOLL_WRITE` 时，内核会尝试“破坏 COW”以便直接写；它与 `ptep_set_wrprotect`/COW 复制路径之间存在窗口，导致写操作可以在“页仍与其他进程共享”时落到物理页上，从而改写本应只读/私有的映射。
+
+**在 ucore 中的模拟**：单核协作调度下没有真正的并发写，所以我们在 `do_pgfault` 里用 `#ifdef COW_RACE_DEMO` 显式构造同一个本质——**在私有副本建立之前提前解除 COW 保护**：
+
+```c
+*ptep |= PTE_W;          /* 提前恢复可写：错误 */
+tlb_invalidate(...);
+local_intr_restore(...);
+schedule();              /* 窗口：让另一个进程访问共享页 */
+return 0;                /* 不复制，直接让原指令重试 */
+```
+
+原 store 重试后直接写进仍与父进程共享的物理页；父进程 `wait` 之后读同一页，看到子进程写下的 `0x2222`：
+
+```
+dirtycow reproduced: parent sees child value 0x2222
+```
+
+为让演示稳定、可复现：
+
+- 演示错误只对固定页 `USTACKTOP - USTACKSIZE`（用户栈 vma 最底部，正常栈不会用到）生效，避免把普通栈页也写穿；
+- 父进程在 `waitpid` 里睡眠，子进程写完退出后才读取，顺序不依赖调度时序；
+- 复现用例与正常用例在同一个 `user/cowtest.c`，用 `-DCOW_RACE_DEMO` 切换。
+
+**与 Linux 的对应关系**：两者都是“COW 保护已经解除，但私有副本尚未建立”的 check-then-act 窗口；Linux 的窗口藏在 `get_user_pages` 与 `ptep_set_wrprotect` 之间，我们的窗口由“提前 `PTE_W=1` + `schedule()`”显式暴露。单核、关中断的真实内核里这个窗口不存在，所以我们的“错误”是人为构造的，用于演示**如果保护顺序写反会发生什么**。
+
+**解决方案（正确实现）**：
+
+1. 共享页始终保持 `PTE_W=0`，直到 `page_insert` 把新页装进当前进程页表；
+2. `page_ref` 检查、`alloc_page`、`memcpy`、`page_insert` 在同一个 `local_intr_save/local_intr_restore` 临界区内完成，中间不 `schedule()`、不被中断；
+3. 只有 `ref==1` 才允许原地恢复 `PTE_W`（此时已没有其他共享者，不存在写穿透）；
+4. 旧页引用计数由 `page_insert` 的 `page_remove_pte` 减一，最后一个使用者退出时由 `exit_mmap` 释放。
+
+这样“检查”和“复制/安装”之间不存在任何可被插入的窗口：共享页在复制完成前始终只读，另一个进程即使同时缺页，也只能走自己的复制路径，不会写到共享页上。
+
+**验证**：
+
+- 正常构建：`cowtest` 的 5 组用例（父子双向写、多页、父先写、fork 后再 fork、demo 地址隔离）全部通过，`cowtest pass.`；
+- `-DCOW_RACE_DEMO` 构建：稳定输出 `dirtycow reproduced: parent sees child value 0x2222`（连跑 2 次均复现）；
+- 回归：`make grade` 130/130。
+
+#### challenge2：用户程序何时被预先加载到内存？
+
+ucore 采用 Link-in-Kernel：用户程序在编译期由 `ld -T tools/user.ld` 链接成 `obj/__user_*.out`，再由内核链接器以 `--format=binary` 嵌入内核镜像（符号 `_binary_obj___user_*_out_start/_size`）。运行时 `user_main` 通过 `KERNEL_EXECVE*` 宏拿到这段内存中的 ELF 字节流，`load_icode` 解析并装入用户地址空间。
+
+与常用操作系统的区别：常用 OS 的 `exec` 从文件系统读取 ELF（磁盘 → 页缓存 → 地址空间），并按需调页；ucore 的用户程序在内核镜像里，`exec` 不需要文件系统，直接 `memcpy` 到用户页。原因：lab5 还没有文件系统（lab8 才做），用 Link-in-Kernel 把“程序装载”从“文件系统 + 块设备”中解耦，专注讲清 ELF 解析、地址空间建立和第一次进 U 态这条主线。
+
+#### 局限
+
+- 只实现 fork 的 COW；`mmap`/`mprotect`/按需调页不在本实验范围；
+- 单核环境没有真实并发，dirtycow 用确定性的人为窗口模拟，不是真正的 SMP 竞态；
+- 演示路径固定一页，只用于复现与解释，不参与正常功能。
+
+---
+
 ## 五、测试与验证
 
 ### 5.1 测试方法
@@ -1344,6 +1462,31 @@ Total Score: 130/130
 
 经助教许可，本地把 `brkfun` 置空、在 `run_qemu` 中增加“QEMU 启动后等 1s 再结束”的分支（判定逻辑、测试程序、分值完全不变），`make grade` 从约 20 分钟降到 **36 秒**，仍为 130/130。改动与还原命令见 `任务指引/lab5/grade.sh_修改说明.md`。
 
+### 5.6 COW Challenge 验证
+
+正常用例（`make build-cowtest`）：
+
+```
+cowtest: checking copy-on-write...
+  [1] parent/child write isolation ok.
+  [2] multi-page and repeated writes ok.
+  [3] parent-write isolation ok.
+  [4] fork-after-fork isolation ok.
+  [5] demo-address isolation ok.
+cowtest pass.
+init check memory pass.
+```
+
+dirtycow 复现（`make clean && make build-cowtest "DEFS+=-DCOW_RACE_DEMO"`）：
+
+```
+dirtycow reproduced: parent sees child value 0x2222
+```
+
+回归：`make grade` → `Total Score: 130/130`。
+
+注意：Makefile 不跟踪 `DEFS` 变化，切换构建前必须先 `make clean`。
+
 ---
 
 ## 六、实验总结与收获
@@ -1365,6 +1508,7 @@ Total Score: 130/130
 | `kernel_execve` 跳 `__trapret` | 进程创建/exec | 原理讲 `exec` 替换映像，实验强调“第一次进 U 态要借异常返回” |
 | `load_icode` 解析 ELF | 程序装载 | 原理讲 ELF 段/页映射，实验用 `mm_map + pgdir_alloc_page` 落地 |
 | `do_fork/copy_mm/dup_mmap/copy_range` | 进程复制 | 原理讲 fork 语义，实验区分 `CLONE_VM` 共享与普通 fork 复制 |
+| COW：fork 共享只读、写缺页复制 | 写时复制（COW） | 原理讲 fork 的惰性复制，实验用只读 PTE + page fault 复制 + 引用计数落地 |
 | `do_exit/do_wait` 状态机 | 进程生命周期 | 原理讲僵尸/孤儿，实验用 `PROC_ZOMBIE + WT_CHILD + 托孤` 实现 |
 | `set_links` 进程树 | 父子/兄弟关系 | 原理讲进程树，实验用 `cptr/optr/yptr` 三指针维护 |
 | 页表/`satp`/TLB | 虚拟内存 | 原理讲分页，实验把“切页表 + 刷 TLB”写成固定顺序 |
@@ -1376,6 +1520,7 @@ Total Score: 130/130
 - **调度算法**：本实验只做 FIFO 轮转，没有优先级/时间片/多级反馈队列（lab6）。
 - **同步互斥**：只用了开关中断的临界区，没有信号量/管程/自旋锁（lab7）。
 - **SMP 与多核**：全部假设单核，未处理多核 TLB shootdown、每核运行队列。
+- **真实多核 COW 竞态**：单核用 `COW_RACE_DEMO` 人为窗口模拟 dirtycow；SMP 下 TLB shootdown 与原子性未覆盖。
 - **信号与进程间通信**：没有信号、管道、共享内存。
 - **内存映射文件**：没有 `mmap`/`munmap`（lab9）。
 
@@ -1386,6 +1531,7 @@ Total Score: 130/130
 3. **跨模块契约要单列**：`do_fork` 的 `set_links`、`RESTORE_ALL` 的 `SPP` 分支、`do_execve` 的页表切换顺序，不写进 prompt 的话，AI 只按本文件写，联调才暴露。
 4. **验收要可执行**：给一条 `gcc -fsyntax-only` 命令和明确的输出行，AI 能自己跑、自己修；人工复核重点放在“顺序、计数、边界”，而不是逐行读代码。
 5. **AI 产出必须人工复核**：子 agent 首版即通过静态检查，但联调仍暴露了 `init_main` 内存断言与 `set_links` 契约问题；AI 能写对“函数”，不一定能写对“模块之间的时序”。
+6. **可复现的错误演示比口头解释有说服力**：dirtycow 用固定页 + 确定性窗口复现，修复版用同一套 COW 测试验证隔离；报告里把“错误路径/正确路径/为什么”分开写。
 
 ---
 
@@ -1402,3 +1548,11 @@ Total Score: 130/130
 | 地址空间复制 | `dup_mmap` | `kern/mm/vmm.c` |
 | 页复制 | `copy_range` | `kern/mm/pmm.c` |
 | 首次运行链 | `__alltraps`、`__trapret`、`forkrets`、`RESTORE_ALL` | `kern/trap/trapentry.S` |
+
+## 附录 B：三位组员的 prompt
+
+- 模块一（孙唯源）：`任务指引/lab5/prompt/模块一_prompt.md`（README 形式，含实现清单与验证记录）
+- 模块二（辛梓晗）：`任务指引/lab5/prompt/模块二_prompt.md`（四段式完整 prompt）
+- 模块三/四（曹珂瑜）：`任务指引/lab5/prompt/模块三_模块四_prompt.md`（四段式完整 prompt）
+- Challenge 1（COW，辛梓晗）：`任务指引/lab5/challenge1/COW_prompt_v1.md`（四段式完整 prompt）
+

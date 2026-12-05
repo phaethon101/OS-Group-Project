@@ -167,6 +167,140 @@ void mm_destroy(struct mm_struct *mm)
     mm = NULL;
 }
 
+// cow_copy_page - 为写缺页分配一页私有副本，并替换当前进程的共享只读映射
+//                 调用者必须已经关中断，且保证 (*ptep & PTE_V) 与 page_ref > 1
+static int
+cow_copy_page(struct mm_struct *mm, struct vma_struct *vma, uintptr_t addr, pte_t *ptep)
+{
+    struct Page *page = pte2page(*ptep);
+    struct Page *npage = alloc_page();
+    if (npage == NULL)
+    {
+        return -E_NO_MEM;
+    }
+
+    // 整页拷贝旧内容；此刻页表还指向旧页，其它共享该页的进程不受影响
+    memcpy(page2kva(npage), page2kva(page), PGSIZE);
+
+    // 新页按 vma 的真实权限建映射；RISC-V 规定 W=1 时 R 必须同时为 1
+    uint32_t perm = PTE_U;
+    if (vma->vm_flags & VM_READ)
+    {
+        perm |= PTE_R;
+    }
+    if (vma->vm_flags & VM_EXEC)
+    {
+        perm |= PTE_X;
+    }
+    if (vma->vm_flags & VM_WRITE)
+    {
+        perm |= PTE_W | PTE_R;
+    }
+
+    // page_insert() 先把新页引用计数加一，再把旧页的引用计数减一；
+    // 旧页只有在最后一个使用者退出时才会真正回收。
+    if (page_insert(mm->pgdir, npage, addr, perm) != 0)
+    {
+        free_page(npage);
+        return -E_NO_MEM;
+    }
+    tlb_invalidate(mm->pgdir, addr);
+    return 0;
+}
+
+#ifdef COW_RACE_DEMO
+/* 演示页地址：用户栈 vma 的最底部一页 [USTACKTOP-USTACKSIZE, USTACKTOP)，
+ * load_icode() 已经把它映射好，正常栈使用不会落到这里。
+ * 把演示错误限制在这一页，避免演示构建下把普通栈页也写穿，
+ * 影响进程自己的栈帧。user/cowtest.c 里用的是同一个地址。 */
+#define COW_RACE_DEMO_ADDR (USTACKTOP - USTACKSIZE)
+#endif
+
+// do_pgfault - 缺页异常处理：COW 的快速路径、复制路径与错误路径
+//             返回 0 表示可以重试原指令（调用者不能修改 tf->epc），
+//             返回负错误码表示这次访问非法或内存不足。
+int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)
+{
+    struct vma_struct *vma;
+    pte_t *ptep;
+    struct Page *page;
+    bool intr_flag;
+    int ret;
+
+    if (mm == NULL || mm->pgdir == NULL)
+    {
+        return -E_INVAL;
+    }
+
+    // (1) 地址必须落在某个 vma 内：本实验不做按需调页，只处理已映射的页
+    vma = find_vma(mm, addr);
+    if (vma == NULL || addr < vma->vm_start || addr >= vma->vm_end)
+    {
+        return -E_INVAL;
+    }
+
+    // (2) 页表项必须有效，COW 只处理“已经在页表里、只是缺少 W”的页
+    ptep = get_pte(mm->pgdir, addr, 0);
+    if (ptep == NULL || !(*ptep & PTE_V))
+    {
+        return -E_INVAL;
+    }
+
+    // (3) 读缺页：COW 只清了 W，读权限仍然有效，直接让指令重试
+    if (!(error_code & 0x1))
+    {
+        return 0;
+    }
+
+    // (4) 写缺页：vma 必须真的可写。代码段等只读 vma 的写缺页是非法访问，
+    //     不能按 COW 复制，否则会破坏真正的只读保护。
+    if (!(vma->vm_flags & VM_WRITE))
+    {
+        return -E_INVAL;
+    }
+
+    // (5) 关中断后以 page_ref 为唯一判据：只剩一个使用者就恢复 W，
+    //     仍被共享才复制。检查、复制、page_insert 必须整体原子。
+    local_intr_save(intr_flag);
+    {
+        page = pte2page(*ptep);
+
+        // 快速路径：没有其它进程共享该页，直接把 PTE 恢复成可写
+        if (page_ref(page) == 1)
+        {
+            *ptep |= PTE_W;
+            tlb_invalidate(mm->pgdir, addr);
+            local_intr_restore(intr_flag);
+            return 0;
+        }
+
+#ifdef COW_RACE_DEMO
+        /* 故意错误（仅 COW_RACE_DEMO 演示构建，正常构建不编译）：
+         * 在复制之前就把共享页恢复为可写，并主动让出 CPU，模拟 dirtycow
+         * 中“检查与复制不原子”的窗口：此时 PTE_W 已经是 1，但物理页仍然
+         * 与其它进程共享；下面的 return 0 让出错指令直接重试，写就会绕过
+         * COW 落到共享页上，另一个进程随后能看到这次写（写穿透）。
+         * 正确修法：始终保持 PTE_W=0，直到 cow_copy_page() 用 page_insert()
+         * 换成私有新页；ref 检查、memcpy、page_insert 必须在同一个
+         * local_intr_save/local_intr_restore 临界区内完成，中途不能让出 CPU。 */
+        if ((error_code & 0x2) &&
+            ((addr & ~(uintptr_t)(PGSIZE - 1)) == COW_RACE_DEMO_ADDR))
+        {
+            *ptep |= PTE_W;
+            tlb_invalidate(mm->pgdir, addr);
+            local_intr_restore(intr_flag);
+            schedule(); /* 模拟被抢占：让其它进程在窗口内访问共享页 */
+            return 0;
+        }
+#endif
+
+        // 复制路径：分配新页，整页拷贝后按 vma 权限建立私有可写映射
+        ret = cow_copy_page(mm, vma, addr, ptep);
+    }
+    local_intr_restore(intr_flag);
+    return ret;
+}
+
 int mm_map(struct mm_struct *mm, uintptr_t addr, size_t len, uint32_t vm_flags,
            struct vma_struct **vma_store)
 {
@@ -248,9 +382,10 @@ int dup_mmap(struct mm_struct *to, struct mm_struct *from)
         }
         insert_vma_struct(to, nvma);
 
-        // fork 路径按页完整复制，不共享物理页
+        // 普通 fork 走 COW：父子共享物理页、双方都只读，写缺页时再复制。
+        // share=0 的整页复制路径保留在 copy_range() 里，便于回退和对比。
         if (copy_range(to->pgdir, from->pgdir, vma->vm_start,
-                       vma->vm_end, 0) != 0)
+                       vma->vm_end, 1) != 0)
         {
             goto bad_dup_mmap;
         }
