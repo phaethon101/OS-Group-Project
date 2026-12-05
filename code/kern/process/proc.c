@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <unistd.h>
+#include <sbi.h>
 
 /* ------------- process/thread mechanism design&implementation -------------
 (an simplified Linux process/thread mechanism )
@@ -155,7 +156,7 @@ void proc_run(struct proc_struct *proc){
         local_intr_restore(intr_flag);
     }
 }
-//lab5 function2 YOUR CODE update alloc_proc
+//lab5 function2 2410621 update alloc_proc
 static struct proc_struct *
 alloc_proc(void)
 {
@@ -326,7 +327,7 @@ find_proc(int pid)
     return NULL;
 }
 
-//lab5 function2 YOUR CODE update kernel_thread
+//lab5 function2 2410621 update kernel_thread
 int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags){
     struct trapframe tf;
 
@@ -387,7 +388,7 @@ put_pgdir(struct mm_struct *mm)
     free_page(kva2page(mm->pgdir));
 }
 
-//lab5 function3 YOUR CODE update copy_mm
+//lab5 function3 2412243 update copy_mm
 // copy_mm - 根据 clone_flags 为新进程共享或复制父进程的地址空间
 static int
 copy_mm(uint32_t clone_flags, struct proc_struct *proc)
@@ -453,7 +454,7 @@ bad_mm:
     return -E_NO_MEM;
 }
 
-//lab5 function2 YOUR CODE
+//lab5 function2 2410621
 static int user_main(void *arg);
 static int init_main(void *arg){
     (void)arg; // 启动参数在本模块里不再使用
@@ -507,6 +508,14 @@ static int init_main(void *arg){
 
     cprintf("init check memory pass.\n");
 
+#ifndef DEBUG_GRADE
+    /* 普通 make qemu 的演示收尾：检查全部通过后主动关机，
+     * 让 QEMU 自行退出并回到 shell；DEBUG_GRADE 构建保持常驻，
+     * 由 100 tick 的 EOT panic 结束（grade 依赖该行为）。 */
+    cprintf("\nlab5: all checks passed, shutting down QEMU...\n");
+    sbi_shutdown();
+#endif
+
     // init 是系统常驻进程，检查完成后不能返回：
     // kernel_thread_entry 在 init_main 返回后会调用 do_exit(0)，
     // 而 do_exit() 拒绝 initproc 并返回，随后会继续执行到非法地址。
@@ -517,7 +526,7 @@ static int init_main(void *arg){
     }
 }
 
-//lab5 function3 YOUR CODE
+//lab5 function3 2412243
 // do_fork - 根据 clone_flags 创建子进程，并把它接入进程树
 int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
 {
@@ -578,7 +587,7 @@ bad_fork_cleanup_proc:
     goto fork_out;
 }
 
-//lab5 function4 YOUR CODE
+//lab5 function4 2412243
 // do_exit - 结束当前进程，释放用户地址空间并通知父进程回收
 int do_exit(int error_code)
 {
@@ -716,7 +725,7 @@ int do_kill(int pid)
 #define KERNEL_EXECVE2(x, xstart, xsize) __KERNEL_EXECVE2(x, xstart, xsize)
 
 
-//lab5 function2 YOUR CODE
+//lab5 function2 2410621
 static int
 kernel_execve(const char *name, unsigned char *binary, size_t size){
     // 先换掉地址空间并配好 current->tf（do_execve 内部会调 load_icode）
