@@ -1302,7 +1302,7 @@ pid 是目标进程 id；current 在内核态；进程哈希表可查；临界�
 
 #### 题目与目标
 
-lab5 的 Challenge 要求：fork 时把父进程用户空间设为只读、子进程共享父进程的用户页；任一进程写共享页时，内核通过 page fault 察觉并复制出新页，使两个进程各自拥有私有页。同时参考 dirtycow（CVE-2016-5195），在 ucore 中模拟这类错误并给出解决方案和解释，交付实现代码、测试用例和设计报告（含类似有限状态自动机的状态转换）。
+lab5 的 Challenge 要求：fork 时把父进程用户空间设为只读、子进程共享父进程的用户页；任一进程写共享页时，内核通过 page fault 察觉并复制出新页，使两个进程各自拥有私有页。同时参考 dirtycow（CVE-2016-5195），在 ucore 中模拟这类错误并给出解决方案和解释，交付实现代码、测试用例和设计报告。
 
 #### 设计
 
@@ -1353,37 +1353,6 @@ lab5 的 Challenge 要求：fork 时把父进程用户空间设为只读、子�
 7. **exit**：各自 unmap，`page_ref` 归零才 free。
 
 一句话：**fork 只做“共享 + 标 COW + 清 W”，第一次写才复制；复制后写者拿到新页，另一方在下一次写时走快速路径恢复 W。**
-
-#### 状态机
-
-以下状态只适用于 `COW_ENABLE` 构建（`build-cowtest` / `make cow`）；普通构建走 `share=0`，不出现 S1。
-
-| 状态 | 含义 | `PTE_W` | `PTE_COW` | `page_ref` |
-|---|---|---|---|---|
-| S0 私有可写 | 只有一个使用者 | 1 | 0 | 1 |
-| S1 共享只读 | fork 后父子共享 | 0 | 1 | ≥2 |
-| S2 复制中 | 已决定复制、尚未 `page_insert`（瞬时） | 0 | 1 | ≥2 |
-| S3 私有可写（写者新页） | 写缺页复制出的新页 | 1 | 0 | 1 |
-
-```
-S0 --fork(share=1)--> S1（父子 PTE 清 W、置 COW，ref+1）
-S1 --写缺页, ref==1--> S0（清 COW、恢复 W，不复制）
-S1 --写缺页, ref>1 --> S2（alloc+memcpy）--page_insert--> S3（新 PTE 无 COW）；旧页 ref-1
-S1 --fork--> S1（ref 继续加；最后一个写者才复制）
-S1/S3 --exit/unmap--> ref-1；ref==0 时 free_page
-```
-
-#### 实现改动
-
-| 文件 | 改动 |
-|---|---|
-| `kern/mm/mmu.h` | 定义 `PTE_COW = 0x100`（RSW bit 8） |
-| `kern/mm/vmm.h` | 声明 `do_pgfault` |
-| `kern/trap/trap.c` | `exception_handler` 增加 load/store page fault 分支，构造 error_code；失败时用户态 `do_exit`、内核态 panic |
-| `kern/mm/vmm.c` | 实现 `cow_copy_page` 与 `do_pgfault`；`dup_mmap` 由 `COW_ENABLE` 选择 `share=1/0` |
-| `kern/mm/pmm.c` | `copy_range(share=1)` 子进程 `perm` 去掉 W 再置 `PTE_COW`、父进程清 W 置 COW + 刷 TLB |
-| `Makefile` | `build-cowtest` 自动加 `-DCOW_ENABLE`；`TOUCH_FILES` 增加 `kern/mm/vmm.c` |
-| `user/cowtest.c` | 新增 COW 正确性测试与 dirtycow 演示 |
 
 #### COW 的页类型
 
