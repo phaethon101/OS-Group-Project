@@ -15,8 +15,9 @@
 #include <sched.h>
 #include <sync.h>
 #include <sbi.h>
+#include <proc.h>
 
-#define TICK_NUM 100
+#define TICK_NUM 500
 
 static void print_ticks()
 {
@@ -49,7 +50,6 @@ bool trap_in_kernel(struct trapframe *tf)
 void print_trapframe(struct trapframe *tf)
 {
     cprintf("trapframe at %p\n", tf);
-    // cprintf("trapframe at 0x%x\n", tf);
     print_regs(&tf->gpr);
     cprintf("  status   0x%08x\n", tf->status);
     cprintf("  epc      0x%08x\n", tf->epc);
@@ -95,16 +95,11 @@ void print_regs(struct pushregs *gpr)
 
 extern struct mm_struct *check_mm_struct;
 
-//lab3 请补充你在lab3中的代码
+//lab6 function1-2 2412243 update interrupt_handler
 static uintptr_t trap_cause_code(uintptr_t cause) {
     return cause & ~((uintptr_t)1 << (sizeof(uintptr_t) * 8 - 1));
 }
-/* *
- * interrupt_handler - 处理中断（scause 最高位为 1）
- *
- * 时钟中断必须在这里重新装载下一次时钟事件，否则只会响一次；
- * 其余中断只做类型区分，无法识别的用 print_trapframe() 兜底。
- * */
+
 void interrupt_handler(struct trapframe *tf) {
     uintptr_t cause = trap_cause_code(tf->cause);
 
@@ -112,11 +107,12 @@ void interrupt_handler(struct trapframe *tf) {
     case IRQ_S_TIMER:
         /* 先续上下一次时钟事件，避免后续处理把定时精度拖偏 */
         clock_set_next_event();
+        /* 更新全局时钟节拍计数 */
         ticks++;
-        /* 时钟中断只标记需要重新调度，真正的进程切换由 trap() 在
-         * 返回用户态前统一完成；在中断处理函数里直接 schedule() 不安全。 */
+        /* 将时钟节拍交给当前调度类处理：时间片递减与 need_resched
+         * 的设置均由调度类内部完成，这里不做硬编码实现 */
         if (current != NULL) {
-            current->need_resched = 1;
+            sched_class_proc_tick(current);
         }
         if (ticks % TICK_NUM == 0) {
             print_ticks();
@@ -134,34 +130,16 @@ void interrupt_handler(struct trapframe *tf) {
         break;
     }
 }
-//lab5 function1 2411204 update exception_handler
 
-/* *
- * instruction_length - 返回 epc 处那条指令的字节长度（2 或 4）
- *
- * RISC-V 规定 32 位指令的低 2 位恒为 0b11，否则是 16 位压缩指令。
- * 本项目默认开启 C 扩展，ebreak 可能被汇编成 2 字节的 c.ebreak，
- * 所以 epc 的推进量不能一律按 4 计算。
- *
- * 这里读的是 epc 处的指令字节，若异常发生在用户态就是用户地址；
- * idt_init() 已经置位 sstatus.SUM，内核可以读用户内存，因此安全。
- * */
+void kernel_execve_ret(struct trapframe *tf, uintptr_t kstacktop);
+
+
+//lab5 请补充你在lab5中的代码
 static size_t instruction_length(uintptr_t epc)
 {
     uint16_t insn = *(volatile uint16_t *)epc;
     return ((insn & 0x3) == 0x3) ? 4 : 2;
 }
-
-/* *
- * exception_handler - 处理异常（scause 最高位为 0）
- *
- * lab3 的版本只处理内核自己的非法指令与断点；lab5 增加用户态系统调用分支：
- * 用户程序执行 ecall 后 scause = CAUSE_USER_ECALL，交给 syscall() 分发。
- *
- * ecall/非法指令/断点分支处理完必须推进 tf->epc，否则 sret 回去会重新
- * 执行同一条指令，形成异常死循环；缺页异常是例外：epc 必须保持不变，
- * 让 sret 回到出错指令重试。
- * */
 void exception_handler(struct trapframe *tf)
 {
     switch (tf->cause)
@@ -173,12 +151,12 @@ void exception_handler(struct trapframe *tf)
         syscall();
         break;
     case CAUSE_ILLEGAL_INSTRUCTION:
-        cprintf("Illegal instruction at 0x%016lx\n", tf->epc);
-        tf->epc += instruction_length(tf->epc);
+        cprintf("Illegal instruction at 0x%016lx\n", tf->epc);//打印错误指令地址
+        tf->epc += instruction_length(tf->epc);//跳过错误指令
         break;
     case CAUSE_BREAKPOINT:
-        cprintf("Breakpoint at 0x%016lx\n", tf->epc);
-        tf->epc += instruction_length(tf->epc);
+        cprintf("Breakpoint at 0x%016lx\n", tf->epc);//打印断点
+        tf->epc += instruction_length(tf->epc);//跳过断点
         break;
     case CAUSE_LOAD_PAGE_FAULT:
     case CAUSE_STORE_PAGE_FAULT:

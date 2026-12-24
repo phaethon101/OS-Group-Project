@@ -12,7 +12,6 @@
 #include <sync.h>
 #include <vmm.h>
 #include <riscv.h>
-#include <dtb.h>
 
 // virtual address of physical page array
 struct Page *pages;
@@ -89,46 +88,24 @@ size_t nr_free_pages(void)
 }
 
 //lab2 请补充你在lab2中的代码
-static void page_init(void) {
-    va_pa_offset = PHYSICAL_MEMORY_OFFSET;
-
+static void
+page_init(void) {
+    extern char end[];
     uint64_t mem_base = get_memory_base();
     uint64_t mem_size = get_memory_size();
 
-    if (mem_base == 0 || mem_size == 0) {
-        panic("page_init: invalid physical memory range from DTB!");
-    }
+    va_pa_offset = PHYSICAL_MEMORY_OFFSET;
+    npage = PPN(mem_base + mem_size);
 
-    uint64_t mem_end = mem_base + mem_size;
-
-    cprintf("physical memory map:\n");
-    cprintf("  memory: 0x%016lx, [0x%016lx, 0x%016lx].\n", mem_size, mem_base, mem_end - 1);
-
-    npage = PPN(mem_end);
-
-    extern char end[];
-    pages = (struct Page *)ROUNDUP((uintptr_t)end, PGSIZE);
-
-    size_t npage_desc = npage - nbase;       
-    size_t desc_size = npage_desc * sizeof(struct Page);
-
-    memset(pages, 0, desc_size);
-    for (size_t i = 0; i < npage_desc; i++) {
+    pages = (struct Page *)ROUNDUP((void *)end, PGSIZE);
+    for (size_t i = 0; i < npage - nbase; i++) {
         SetPageReserved(pages + i);
     }
 
-    uintptr_t pages_end_pa = PADDR(pages) + desc_size;
-    uintptr_t free_begin_pa = ROUNDUP(pages_end_pa, PGSIZE);
-    uintptr_t free_end_pa = ROUNDDOWN(mem_end, PGSIZE);
-
-    if (free_begin_pa < free_end_pa) {
-        size_t n = (free_end_pa - free_begin_pa) / PGSIZE;
-        init_memmap(pa2page(free_begin_pa), n);
-    }
-}
-
-static void enable_paging(void){
-    write_csr(satp, 0x8000000000000000 | (boot_pgdir_pa >> RISCV_PGSHIFT));
+    uintptr_t freemem = ROUNDUP(PADDR((uintptr_t)pages) +
+                                sizeof(struct Page) * (npage - nbase), PGSIZE);
+    uintptr_t mem_end = mem_base + mem_size;
+    init_memmap(pa2page(freemem), (mem_end - freemem) / PGSIZE);
 }
 // boot_map_segment - setup&enable the paging mechanism
 // parameters
@@ -264,60 +241,18 @@ struct Page *get_page(pde_t *pgdir, uintptr_t la, pte_t **ptep_store)
 static inline void page_remove_pte(pde_t *pgdir, uintptr_t la, pte_t *ptep)
 {
     if (*ptep & PTE_V)
-    {
-        struct Page *page = pte2page(*ptep);
-        page_ref_dec(page);
-        if (page_ref(page) == 0)
-        {
+    { //(1) check if this page table entry is
+        struct Page *page =
+            pte2page(*ptep); //(2) find corresponding page to pte
+        page_ref_dec(page);  //(3) decrease page reference
+        if (page_ref(page) ==
+            0)
+        { //(4) and free this page when page reference reachs 0
             free_page(page);
         }
-        *ptep = 0;
-        tlb_invalidate(pgdir, la);
+        *ptep = 0;                 //(5) clear second page table entry
+        tlb_invalidate(pgdir, la); //(6) flush tlb
     }
-}
-void page_remove(pde_t *pgdir, uintptr_t la)
-{
-    // create = 0：只查不建，不能为了删除一条映射而去新分配页表页
-    pte_t *ptep = get_pte(pgdir, la, 0);
-    if (ptep != NULL)
-    {
-        page_remove_pte(pgdir, la, ptep);
-    }
-}
-int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm)
-{
-    // create = 1：中间级页表页不存在就现分配
-    pte_t *ptep = get_pte(pgdir, la, 1);
-    if (ptep == NULL)
-    {
-        return -E_NO_MEM;
-    }
-
-    // 先为这条新映射加一次引用；若发现是"同一页重复建映射"再退回去
-    page_ref_inc(page);
-
-    if (*ptep & PTE_V)
-    {
-        struct Page *p = pte2page(*ptep);
-        if (p == page)
-        {
-            // 情况一：la 原本就映射到同一个物理页，只是要改权限。
-            // 不能走 page_remove_pte，否则会把刚加的这次引用和原有的那次
-            // 一起减掉，引用计数会凭空少一个。
-            page_ref_dec(page);
-        }
-        else
-        {
-            // 情况二：la 已经映射到别的物理页，先把旧映射完整撤销
-            // （旧的引用计数要减，减到 0 就回收那一页）
-            page_remove_pte(pgdir, la, ptep);
-        }
-    }
-
-    // pte_create() 内部已经或上 PTE_V，perm 只负责 RWXU 等权限位
-    *ptep = pte_create(page2ppn(page), perm);
-    tlb_invalidate(pgdir, la);
-    return 0;
 }
 
 void unmap_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
@@ -402,10 +337,53 @@ void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
     } while (d1start != 0 && d1start < end);
 }
 
+//lab4 请补充你在lab4中的代码
+void page_remove(pde_t *pgdir, uintptr_t la)
+{
+    // create = 0：只查不建，不能为了删除一条映射而去新分配页表页
+    pte_t *ptep = get_pte(pgdir, la, 0);
+    if (ptep != NULL)
+    {
+        page_remove_pte(pgdir, la, ptep);
+    }
+}
 
-//lab5 function3 2412243 
-// copy_range - 以页为单位复制 [start, end) 的映射
-//              share 为 true 时父子共享物理页，否则为子进程分配新页并复制内容
+int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm)
+{
+    // create = 1：中间级页表页不存在就现分配
+    pte_t *ptep = get_pte(pgdir, la, 1);
+    if (ptep == NULL)
+    {
+        return -E_NO_MEM;
+    }
+
+    // 先为这条新映射加一次引用；若发现是"同一页重复建映射"再退回去
+    page_ref_inc(page);
+
+    if (*ptep & PTE_V)
+    {
+        struct Page *p = pte2page(*ptep);
+        if (p == page)
+        {
+            // 情况一：la 原本就映射到同一个物理页，只是要改权限。
+            // 不能走 page_remove_pte，否则会把刚加的这次引用和原有的那次
+            // 一起减掉，引用计数会凭空少一个。
+            page_ref_dec(page);
+        }
+        else
+        {
+            // 情况二：la 已经映射到别的物理页，先把旧映射完整撤销
+            // （旧的引用计数要减，减到 0 就回收那一页）
+            page_remove_pte(pgdir, la, ptep);
+        }
+    }
+
+    // pte_create() 内部已经或上 PTE_V，perm 只负责 RWXU 等权限位
+    *ptep = pte_create(page2ppn(page), perm);
+    tlb_invalidate(pgdir, la);
+    return 0;
+}
+//lab5 请补充你在lab5中的代码
 int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
 {
     assert(start % PGSIZE == 0 && end % PGSIZE == 0);

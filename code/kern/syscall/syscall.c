@@ -5,10 +5,10 @@
 #include <stdio.h>
 #include <pmm.h>
 #include <assert.h>
+#include <clock.h>
 #include <error.h>
 
-/* 分发表要用到下面这些内核处理函数，而 C 语言要求"先声明后使用"，
- * 分发表又位于本文件靠前的位置，因此先给出前置声明。 */
+//lab5 请补充你在lab5中的代码
 static int sys_exit(uint64_t arg[]);
 static int sys_fork(uint64_t arg[]);
 static int sys_wait(uint64_t arg[]);
@@ -18,6 +18,8 @@ static int sys_kill(uint64_t arg[]);
 static int sys_getpid(uint64_t arg[]);
 static int sys_putc(uint64_t arg[]);
 static int sys_pgdir(uint64_t arg[]);
+static int sys_gettime(uint64_t arg[]);
+static int sys_lab6_set_priority(uint64_t arg[]);
 
 static int (*syscalls[])(uint64_t arg[]) = {
     [SYS_exit]              sys_exit,
@@ -29,22 +31,12 @@ static int (*syscalls[])(uint64_t arg[]) = {
     [SYS_getpid]            sys_getpid,
     [SYS_putc]              sys_putc,
     [SYS_pgdir]             sys_pgdir,
+    [SYS_gettime]           sys_gettime,
+    [SYS_lab6_set_priority]  sys_lab6_set_priority,
 };
 
 #define NUM_SYSCALLS        ((sizeof(syscalls)) / (sizeof(syscalls[0])))
 
-//lab5 function1 2411204
-
-/* *
- * syscall - 系统调用统一入口
- *
- * 由 exception_handler() 在识别出 CAUSE_USER_ECALL 后调用。
- * 约定：用户态把系统调用号放在 a0，参数依次放在 a1~a5；
- * 内核处理完把返回值写回 a0，用户库执行完 ecall 后再从 a0 取结果。
- *
- * 本函数只负责"取号 → 查表 → 取参 → 调处理函数 → 写回返回值"，
- * 真正的语义（权限检查、进程状态变化、资源回收）由 sys_* 与 do_* 完成。
- * */
 void syscall(void)
 {
     struct trapframe *tf = current->tf;
@@ -147,5 +139,14 @@ static int sys_putc(uint64_t arg[])
 static int sys_pgdir(uint64_t arg[])
 {
     (void)arg;
+    return 0;
+}
+
+static int sys_gettime(uint64_t arg[]){
+    return (int)ticks*10;
+}
+static int sys_lab6_set_priority(uint64_t arg[]){
+    uint64_t priority = (uint64_t)arg[0];
+    lab6_set_priority(priority);
     return 0;
 }

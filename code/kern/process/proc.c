@@ -12,7 +12,6 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <unistd.h>
-#include <sbi.h>
 
 /* ------------- process/thread mechanism design&implementation -------------
 (an simplified Linux process/thread mechanism )
@@ -81,14 +80,13 @@ static int nr_process = 0;
 
 void kernel_thread_entry(void);
 void forkrets(struct trapframe *tf);
-void switch_to(struct context *from, struct context *to);
 
 // 这些函数在文件中后置定义，先声明以便 proc_init/copy_thread 提前引用
 static struct proc_struct *alloc_proc(void);
 static void forkret(void);
 static int init_main(void *arg);
+void switch_to(struct context *from, struct context *to);
 
-//lab4 请补充你在lab4中的代码
 static void copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf){
     proc->tf = (struct trapframe *)(esp - sizeof(struct trapframe));
     *(proc->tf) = *tf;
@@ -156,7 +154,8 @@ void proc_run(struct proc_struct *proc){
         local_intr_restore(intr_flag);
     }
 }
-//lab5 function2 2410621 update alloc_proc
+
+//lab6 function1-1 2412243 update alloc_proc 
 static struct proc_struct *
 alloc_proc(void)
 {
@@ -181,10 +180,16 @@ alloc_proc(void)
         proc->cptr = proc->yptr = proc->optr = NULL; // 进程树关系
         list_init(&(proc->list_link));
         list_init(&(proc->hash_link));
+        // lab6 新增调度字段初始化：进程尚未加入任何运行队列
+        proc->rq = NULL;
+        list_init(&(proc->run_link));
+        proc->time_slice = 0;
+        skew_heap_init(&(proc->lab6_run_pool));
+        proc->lab6_stride = 0;
+        proc->lab6_priority = 1;
     }
     return proc;
 }
-
 
 // set_proc_name - set the name of proc
 char *
@@ -282,9 +287,6 @@ get_pid(void)
 
 
 
-
-
-
 // forkret -- the first kernel entry point of a new thread/process
 // NOTE: the addr of forkret is setted in copy_thread function
 //       after switch_to, the current proc will execute here.
@@ -326,6 +328,7 @@ find_proc(int pid)
     }
     return NULL;
 }
+
 
 //lab5 function2 2410621 update kernel_thread
 int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags){
@@ -412,12 +415,12 @@ copy_mm(uint32_t clone_flags, struct proc_struct *proc)
     }
 
     // 普通 fork：为子进程创建独立的 mm 和页目录
-    if ((mm = mm_create()) == NULL)
+    if ((mm = mm_create()) == NULL)//初始化
     {
         return -E_NO_MEM;
     }
 
-    if (setup_pgdir(mm) != 0)
+    if (setup_pgdir(mm) != 0)//分配并初始化页表
     {
         goto bad_mm;
     }
@@ -425,7 +428,7 @@ copy_mm(uint32_t clone_flags, struct proc_struct *proc)
     // 复制父进程的全部合法 vma 以及对应的页面映射
     lock_mm(oldmm);
     {
-        lock_mm(mm);
+        lock_mm(mm);//加锁避免并发fork时出现死锁
         {
             ret = dup_mmap(mm, oldmm);
         }
@@ -446,11 +449,11 @@ good_mm:
 
 bad_mm:
     // dup_mmap 失败时已回滚 to 中创建的 vma 和页面映射
-    if (mm->pgdir != NULL)
+    if (mm->pgdir != NULL)//释放页目录表
     {
         put_pgdir(mm);
     }
-    mm_destroy(mm);
+    mm_destroy(mm);//释放链表和mm
     return -E_NO_MEM;
 }
 
@@ -508,14 +511,6 @@ static int init_main(void *arg){
 
     cprintf("init check memory pass.\n");
 
-#ifndef DEBUG_GRADE
-    /* 普通 make qemu 的演示收尾：检查全部通过后主动关机，
-     * 让 QEMU 自行退出并回到 shell；DEBUG_GRADE 构建保持常驻，
-     * 由 100 tick 的 EOT panic 结束（grade 依赖该行为）。 */
-    cprintf("\nlab5: all checks passed, shutting down QEMU...\n");
-    sbi_shutdown();
-#endif
-
     // init 是系统常驻进程，检查完成后不能返回：
     // kernel_thread_entry 在 init_main 返回后会调用 do_exit(0)，
     // 而 do_exit() 拒绝 initproc 并返回，随后会继续执行到非法地址。
@@ -526,8 +521,6 @@ static int init_main(void *arg){
     }
 }
 
-//lab5 function3 2412243
-// do_fork - 根据 clone_flags 创建子进程，并把它接入进程树
 int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
 {
     int ret = -E_NO_FREE_PROC;
@@ -536,24 +529,25 @@ int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
 
     // 子进程总是从自己的内核栈开始运行，stack 参数保留但不再使用
     (void)stack;
-
+    // 资源上限检查
     if (nr_process >= MAX_PROCESS)
     {
         goto fork_out;
     }
-
+    // 清零恢复初值
     ret = -E_NO_MEM;
     if ((proc = alloc_proc()) == NULL)
     {
         goto fork_out;
     }
+    //建立父子关系
     proc->parent = current;
-
+    //创建内核栈
     if (setup_kstack(proc) != 0)
     {
         goto bad_fork_cleanup_proc;
     }
-
+    //决定共享还是新建地址空间
     if (copy_mm(clone_flags, proc) != 0)
     {
         goto bad_fork_cleanup_kstack;
@@ -561,14 +555,15 @@ int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
 
     // 把父进程的 trapframe 复制到子进程内核栈顶，并设置首次调度入口
     copy_thread(proc, proc->kstack + KSTACKSIZE, tf);
+    //继承父进程名字
     set_proc_name(proc, current->name);
 
     // pid 分配、哈希表插入和进程树链接都必须在临界区内完成
     local_intr_save(intr_flag);
     {
         proc->pid = get_pid();
-        hash_proc(proc);
-        set_links(proc);
+        hash_proc(proc);//按pid哈希插入
+        set_links(proc);//加入链表，并挂到父进程的兄弟链
     }
     local_intr_restore(intr_flag);
 
@@ -581,15 +576,13 @@ fork_out:
     return ret;
 
 bad_fork_cleanup_kstack:
-    put_kstack(proc);
+    put_kstack(proc);//释放栈空间
 bad_fork_cleanup_proc:
-    kfree(proc);
+    kfree(proc);//释放内核
     goto fork_out;
 }
 
-//lab5 function4 2412243
-// do_exit - 结束当前进程，释放用户地址空间并通知父进程回收
-int do_exit(int error_code)
+int do_exit(int error_code)//只释放mm
 {
     // idle 和 init 进程是系统运行的基础，不允许退出
     if (current == idleproc || current == initproc)
@@ -610,7 +603,7 @@ int do_exit(int error_code)
         bool destroy_mm = 0;
         lock_mm(mm);
         {
-            if (mm_count_dec(mm) == 0)
+            if (mm_count_dec(mm) == 0)//判断是否需要真正销毁
             {
                 exit_mmap(mm);
                 put_pgdir(mm);
@@ -645,10 +638,10 @@ int do_exit(int error_code)
         {
             struct proc_struct *proc = current->cptr;
             current->cptr = proc->optr;
-            proc->yptr = NULL;
+            proc->yptr = NULL;//将孩子节点从链上摘下
             if ((proc->optr = initproc->cptr) != NULL)
             {
-                proc->optr->yptr = proc;
+                proc->optr->yptr = proc;//维护双向兄弟链
             }
             proc->parent = initproc;
             initproc->cptr = proc;
@@ -667,7 +660,7 @@ int do_exit(int error_code)
 }
 
 // do_yield - 主动放弃 CPU，让调度器尽快重新选择进程
-int do_yield(void)
+int do_yield(void)//调用该函数时仍处于陷入处理路径上，如果直接切线程会打乱后续判断
 {
     // 只标记当前进程需要重新调度，不在这里直接切换进程。
     // 用户态通过 sys_yield() 返回后，trap() 会在返回用户态前检查
@@ -683,15 +676,15 @@ int do_kill(int pid)
     int ret = -E_INVAL;
     bool intr_flag;
 
-    local_intr_save(intr_flag);
+    local_intr_save(intr_flag);//关中断
     {
         if ((proc = find_proc(pid)) != NULL)
         {
             // 只设置退出标记，由目标进程自己在合适的时机调用 do_exit
             if (!(proc->flags & PF_EXITING))
             {
-                proc->flags |= PF_EXITING;
-                if (proc->state == PROC_SLEEPING)
+                proc->flags |= PF_EXITING;//幂等置位
+                if (proc->state == PROC_SLEEPING)//处于睡眠状态则唤醒
                 {
                     wakeup_proc(proc);
                 }
@@ -723,7 +716,6 @@ int do_kill(int pid)
 })
 
 #define KERNEL_EXECVE2(x, xstart, xsize) __KERNEL_EXECVE2(x, xstart, xsize)
-
 
 //lab5 function2 2410621
 static int
@@ -758,7 +750,7 @@ static int user_main(void *arg){
 static int load_icode(unsigned char *binary, size_t size){
     if (current->mm != NULL)
     {
-        panic("load_icode: current->mm must be empty.\n");
+        panic("load_icode: current->mm must be empty.\n");//显示忘记拆旧mm
     }
 
     // 先拒绝明显无效的映像，避免后续按不可信字段做地址运算
@@ -1015,7 +1007,7 @@ repeat:
     if (pid != 0)
     {
         proc = find_proc(pid);
-        if (proc != NULL && proc->parent == current)
+        if (proc != NULL && proc->parent == current)//防止影响其他进程的孩子
         {
             haskid = 1;
             if (proc->state == PROC_ZOMBIE)
@@ -1042,18 +1034,18 @@ repeat:
     {
         // 有子进程但都还活着：睡到子进程 do_exit 把自己唤醒
         current->state = PROC_SLEEPING;
-        current->wait_state = WT_CHILD;
+        current->wait_state = WT_CHILD;//被唤醒的依据
         schedule();
-        if (current->flags & PF_EXITING)
+        if (current->flags & PF_EXITING)//进行自我检查
         {
             // 睡眠期间自己被 kill，不再重试
             do_exit(-E_KILLED);
         }
-        goto repeat;
+        goto repeat;//重新扫描，而不是假设刚醒就为僵尸态
     }
     return -E_BAD_PROC;
 
-found:
+found://进行回收
     if (proc == idleproc || proc == initproc)
     {
         panic("wait idleproc or initproc.\n");
@@ -1070,6 +1062,16 @@ found:
     }
     local_intr_restore(intr_flag);
     put_kstack(proc);
-    kfree(proc);
+    kfree(proc);//先摘链再释放，防止竞争者访问已释放内存
     return 0;
+}
+
+// For lab6, set the process's priority (bigger value will get more CPU time)
+void lab6_set_priority(uint32_t priority)
+{
+    cprintf("set priority to %d\n", priority);
+    if (priority == 0)
+        current->lab6_priority = 1;
+    else
+        current->lab6_priority = priority;
 }

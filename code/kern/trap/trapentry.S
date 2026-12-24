@@ -67,36 +67,30 @@ _save_context:
 
     .macro RESTORE_ALL
 
-    #lab5: restore the complete context and the sscratch convention used
-    # by SAVE_ALL to select the next trap stack.
-
-    # (1) Restore sstatus/sepc. Keep SIE clear until sret so that an
-    #     interrupt cannot observe a half-restored sscratch.
-    LOAD s1, 32*REGBYTES(sp)
-    LOAD s2, 33*REGBYTES(sp)
-    li   s3, SSTATUS_SIE
+    #lab5:填写你在lab5中实现的代码
+    # (1) 恢复sstatus/sepc。在sret之前保持SIE为清状态，以便中断无法观察到半恢复状态的划痕
+    LOAD s1, 32*REGBYTES(sp)  #保存的sstatus
+    LOAD s2, 33*REGBYTES(sp)  #保存的sepc
+    li   s3, SSTATUS_SIE      #清除SIE，此时sscratch还未设置好，若不清除会导致SAVE_ALL按错误的栈约定换栈
     not  s3, s3
     and  s1, s1, s3
     csrw sstatus, s1
     csrw sepc, s2
 
-    # (2) On return to user mode (SPP == 0), sscratch must hold the
-    #     kernel stack top so that the next user trap starts from the
-    #     top of this process's kernel stack. On return to supervisor
-    #     mode (SPP == 1), sscratch must be zero so that SAVE_ALL
-    #     continues on the current kernel stack.
+    # (2) 在返回到用户模式（SPP == 0）时，sscratch必须保存内核堆栈的顶部地址，
+    #     以便下一个用户陷阱从该进程内核堆栈的顶部开始执行。在返回到监督模式（SPP == 1）时，
+    #     sscratch必须为零，以便SAVE_ALL（全保存）操作在当前内核堆栈上继续执行。
     li   s3, SSTATUS_SPP
     and  s3, s1, s3
-    bnez s3, 1f
-    addi s0, sp, 36*REGBYTES
-    csrw sscratch, s0
+    bnez s3, 1f               #SPP为1，返回内核态
+    addi s0, sp, 36*REGBYTES  #SPP为0，sscratch为trapframe之上的内核栈顶
+    csrw sscratch, s0         
     j    2f
 1:
-    csrw sscratch, x0
+    csrw sscratch, x0         #返回内核态，sscratch为0
 2:
 
-    # (3) Restore general registers. sp (x2) is restored last because it
-    #     is the base address used to access the trapframe.
+    # (3) 恢复通用寄存器。由于sp (x2)是用于访问陷阱帧的基地址，因此最后才恢复它。
     LOAD x1, 1*REGBYTES(sp)
     LOAD x3, 3*REGBYTES(sp)
     LOAD x4, 4*REGBYTES(sp)
@@ -134,10 +128,17 @@ _save_context:
 __alltraps:
     SAVE_ALL
 
-    #lab3:填写你在lab3中实现的代码
+    #lab3:填写你在lab3中完成的代码
     # sp should be the same as before "jal trap"
-    mv a0, sp
+    # pass the trapframe (top of the kernel stack) to trap() in a0,
+    # which is the first argument according to the RISC-V ABI
+    move a0, sp
+    # call the C trap handler
     jal trap
+    # sp should be the same as before "jal trap"
+    # trap() has returned, restore the context and return via sret
+    j __trapret
+
     .globl __trapret
 __trapret:
     RESTORE_ALL
